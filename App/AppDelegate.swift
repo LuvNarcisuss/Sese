@@ -2,6 +2,11 @@ import UIKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Wallet.shared.recoverQueuedTransactions()
+        return true
+    }
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         EntryPush.shared.complete(deviceToken)
     }
@@ -17,13 +22,24 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
     private let wallet = Wallet.shared
     private var portal: CommunityPortal?
     private var attempt = UUID()
+    private var entryReady = false
+    private var catalogReady = false
+    private var loading: EntryLoadingView?
     private var entryTask: Task<Void, Error>?
-    private let consentKey = "Sese.CommunityEntry.32948410.SignedInAccount"
+    private let consentKey = ExternalOrderConsent.accountKey
+    private var sessionDefaults: UserDefaults {
+#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
+        if ModerationAcceptanceFixture.shared != nil { return UserDefaults(suiteName: "Sese.Acceptance.Entry")! }
+#endif
+        return .standard
+    }
+
     private let completionKey = "Sese.CommunityEntry.32948410.CompletedAccount"
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
+        window.backgroundColor = Theme.ink
         self.window = window
         do {
             let api = try CommunityAPI()
@@ -31,14 +47,17 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             wallet.api = api
             portal = CommunityPortal(window: window, api: api, wallet: wallet, showHome: { [weak self] in
                 self?.showTabs()
-            }, onExpiry: { [weak self] in self?.showWelcome() })
+            }, onExpiry: { [weak self] in self?.leaveSession() })
             EntryConnection.shared.onNetworkChange = { [weak self] available in
                 self?.portal?.networkChanged(available: available)
-                if available, let member = self?.api?.memberID { self?.wallet.recover(for: member) }
+                if available, let member = self?.api?.memberID {
+                    self?.wallet.retryOrders(for: member, immediately: true)
+                    self?.wallet.recover(for: member)
+                }
             }
-            Task { try? await EntryConnection.shared.wait(for: api.configuration.url) }
+
             if let stored = api.client.auth.currentSession?.user.id,
-               UserDefaults.standard.string(forKey: consentKey) == stored.uuidString {
+               sessionDefaults.string(forKey: consentKey) == stored.uuidString {
                 restore()
             } else {
                 showWelcome()
@@ -47,6 +66,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             window.rootViewController = EntryPage(mode: .unavailable, api: nil) {}
         }
         window.makeKeyAndVisible()
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        portal?.enteredBackground()
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
@@ -59,6 +82,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
 
     private func cancelEntry() {
         attempt = UUID()
+        loading?.removeFromSuperview()
+        loading = nil
         entryTask?.cancel()
         entryTask = nil
         portal?.stop()
@@ -66,60 +91,90 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
     }
 
     private func showWelcome(errorMessage: String? = nil) {
-        cancelEntry()
-        UserDefaults.standard.removeObject(forKey: consentKey)
-        UserDefaults.standard.removeObject(forKey: completionKey)
-        guard let api else { return }
-        api.endExternalSession()
+        guard let api, let window else { return }
         let welcome = EntryPage(mode: .welcome, api: api) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.beginEntry(cold: false)
         }
-        window?.rootViewController = navigation(welcome)
         if let errorMessage { welcome.showEntryError(errorMessage) }
+        // Prepare the destination underneath the community window before releasing it.
+        UIView.performWithoutAnimation {
+            window.rootViewController = navigation(welcome)
+            window.layoutIfNeeded()
+            welcome.view.layoutIfNeeded()
+            cancelEntry()
+        }
+        sessionDefaults.removeObject(forKey: consentKey)
+        sessionDefaults.removeObject(forKey: completionKey)
+#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
+        if ModerationAcceptanceFixture.shared == nil { EntrySnapshot.clear() }
+#else
+        EntrySnapshot.clear()
+#endif
+        api.endExternalSession()
     }
 
-    private func restore() {
+    private func leaveSession() {
+        showWelcome()
+        api?.beginSignOut()
+    }
+
+    private func showLoading() {
+        guard let window, loading == nil else { return }
+        entryReady = false
+        catalogReady = false
+        let cover = EntryLoadingView(frame: window.bounds)
+        window.addSubview(cover)
+        loading = cover
+    }
+
+    private func finishLoadingIfReady() {
+        guard entryReady && catalogReady else { return }
+        loading?.removeFromSuperview()
+        loading = nil
+    }
+
+    private func restore(renew: Bool = false) {
         let gate = EntryRestorePage()
-        gate.retry = { [weak self] in self?.restore() }
+        gate.retry = { [weak self] in self?.restore(renew: true) }
         gate.back = { [weak self] in self?.showWelcome() }
         window?.rootViewController = gate
+        showLoading()
         Task { [weak self] in
-            do { try await self?.beginEntry(cold: true) }
+            guard let self, window?.rootViewController === gate else { return }
+            do { try await beginEntry(cold: true, renew: renew) }
             catch is CancellationError { return }
             catch {
-                guard let self else { return }
-                self.window?.rootViewController = gate
+                guard window?.rootViewController === gate else { return }
                 gate.showError()
             }
         }
     }
 
-    private func beginEntry(cold: Bool) async throws {
+    private func beginEntry(cold: Bool, renew: Bool = false) async throws {
         guard let api, let portal, entryTask == nil else { throw CommunityError.unavailable }
+        showLoading()
         let ticket = UUID()
         attempt = ticket
         let job = Task {
-            let route = try await api.signIn()
+            let route = try await api.signIn(restoring: cold && !renew)
             try Task.checkCancellation()
             guard attempt == ticket, let member = api.memberID else { throw CancellationError() }
             let binding: String
             switch route {
             case .external(let origin, let appID):
                 binding = [member.uuidString, origin.absoluteString, appID].joined(separator: "|")
-                if cold && UserDefaults.standard.string(forKey: completionKey) != binding {
-                    showWelcome()
-                    throw CancellationError()
-                }
             case .nativeSupabase, .standalone:
                 binding = member.uuidString
             }
-            UserDefaults.standard.set(member.uuidString, forKey: consentKey)
+            sessionDefaults.set(member.uuidString, forKey: consentKey)
             wallet.bind(member)
             try await portal.enter(route)
             try Task.checkCancellation()
             guard attempt == ticket, api.memberID == member else { throw CancellationError() }
-            UserDefaults.standard.set(binding, forKey: completionKey)
+            entryReady = true
+            finishLoadingIfReady()
+            sessionDefaults.set(binding, forKey: completionKey)
         }
         entryTask = job
         defer { if attempt == ticket { entryTask = nil } }
@@ -127,11 +182,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             try await job.value
         } catch {
             guard attempt == ticket else { throw CancellationError() }
-            portal.stop()
-            wallet.bind(nil)
-            api.endExternalSession()
             if !cold, window?.rootViewController is UITabBarController {
                 showWelcome(errorMessage: (error as? CommunityError)?.errorDescription ?? "Sign-in could not finish. Please try again.")
+            } else {
+                portal.stop()
+                wallet.bind(nil)
+                api.endExternalSession()
+                loading?.removeFromSuperview()
+                loading = nil
             }
             throw error
         }
@@ -147,8 +205,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         wallet.bind(memberID)
         let tabs = UITabBarController()
         tabs.delegate = self
+        let feed = ShortsFeedPage(api: api)
+        let generation = attempt
+        feed.onInitialCatalog = { [weak self] in
+            guard let self, attempt == generation else { return }
+            catalogReady = true
+            finishLoadingIfReady()
+        }
         let pages: [(UIViewController, String, String)] = [
-            (ShortsFeedPage(api: api), "Shorts", "shorts"),
+            (feed, "Shorts", "shorts"),
             (DistrictMapPage(memberID: memberID, wallet: wallet, api: api), "Districts", "districts"),
             (CatalogPage(.cosplay, api: api), "Cosplay", "cosplay"),
             (InboxPage(api: api), "Chats", "chats"),
@@ -180,6 +245,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         tabs.tabBar.standardAppearance = appearance
         tabs.tabBar.scrollEdgeAppearance = appearance
         window?.rootViewController = tabs
+        if let loading { window?.bringSubviewToFront(loading) }
         Task { await api.reconcileSafety() }
     }
 
@@ -232,4 +298,38 @@ private final class EntryRestorePage: UIViewController {
         again.isHidden = false
         exitButton.isHidden = false
     }
+}
+
+private final class EntryLoadingView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        accessibilityIdentifier = "entry.loading"
+        isAccessibilityElement = true
+        accessibilityLabel = "Loading community"
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundColor = Theme.ink
+        let bars = UIStackView()
+        bars.axis = .vertical
+        bars.spacing = 18
+        bars.alignment = .leading
+        bars.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bars)
+        NSLayoutConstraint.activate([
+            bars.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            bars.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            bars.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -56)
+        ])
+        for (width, height) in [(0.45, 22.0), (0.88, 14.0), (0.68, 14.0)] {
+            let bar = UIView()
+            bar.layer.cornerRadius = CGFloat(height / 2)
+            bar.backgroundColor = Theme.panel
+            bars.addArrangedSubview(bar)
+            bar.widthAnchor.constraint(equalTo: bars.widthAnchor, multiplier: CGFloat(width)).isActive = true
+            bar.heightAnchor.constraint(equalToConstant: CGFloat(height)).isActive = true
+        }
+        if !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.85, delay: 0, options: [.autoreverse, .repeat, .allowUserInteraction]) { bars.alpha = 0.45 }
+        }
+    }
+    required init?(coder: NSCoder) { nil }
 }

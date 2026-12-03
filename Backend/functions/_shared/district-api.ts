@@ -13,6 +13,7 @@ const errors: Record<string, [number, string]> = {
   processing: [409, "This order is being confirmed."],
   reconciliation: [409, "This order is awaiting reconciliation."],
   upstream_declined: [422, "The order service declined this purchase."],
+  receipt_missing_transaction: [409, "The receipt does not contain this transaction."],
   environment_mismatch: [422, "This wallet requires a production App Store purchase."],
   service_unavailable: [503, "The wallet service is temporarily unavailable."],
 };
@@ -125,7 +126,8 @@ export async function rpc(name: string, args: Fields): Promise<Fields> {
   return result;
 }
 
-export function walletEndpoint(handle: (member: Identity, request: Fields) => Promise<Fields>) {
+export function walletEndpoint(handle: (member: Identity, request: Fields) => Promise<Fields>,
+  requiresBalance: (input: Fields) => boolean = () => true) {
   return async (request: Request) => {
     const headers = { "Cache-Control": "no-store" };
     if (request.method !== "POST") return Response.json({ code: 405, message: "POST required." }, { status: 405, headers });
@@ -137,7 +139,7 @@ export function walletEndpoint(handle: (member: Identity, request: Fields) => Pr
       let input: Fields;
       try { input = obj(await readJSON(request.body, 4 * 1024 * 1024)); } catch { fail(); }
       const data = await handle(member, input);
-      if (!Number.isSafeInteger(data.balance) || (data.balance as number) < 0) fail("service_unavailable");
+      if (requiresBalance(input) && (!Number.isSafeInteger(data.balance) || (data.balance as number) < 0)) fail("service_unavailable");
       return Response.json({ code: 0, message: "ok", data }, { headers });
     } catch (error) {
       const reason = error instanceof WalletFailure && Object.hasOwn(errors, error.message) ? error.message : "service_unavailable";

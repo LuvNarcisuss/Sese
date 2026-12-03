@@ -49,8 +49,10 @@
 		F37240DCA597DA426AEDD582 /* Districts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AC89197189B56301F7129D1 /* Districts.swift */; };
 		F38DF65D2D0CB6B6F15FCAB0 /* CommunityAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55456CC8AC0473744E80251 /* CommunityAPI.swift */; };
 		F42506C42718E19CCE843924 /* ConfiguredRealtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4E721E251075C64AAB1FB31 /* ConfiguredRealtime.swift */; };
+		F437D21EA34D49BC8B44CA60 /* SupportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C34336AFFB824AA48C44845D /* SupportPage.swift */; };
 		FCE5373DA0A32DEB3D73BF3F /* WorksPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD22FF7E231F60711CC60615 /* WorksPages.swift */; };
 		FF284A2145CCF18A6F7650BC /* CommunityPortalPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E2A0EB6762B6F7651620B9D /* CommunityPortalPage.swift */; };
+		FFB18A17E7724D4B996D9BB1 /* CommunityWebOrigin.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFB18A17E7724D4B996D9BB2 /* CommunityWebOrigin.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -82,6 +84,7 @@
 		4A3ABD38D61D68D8359F6F2E /* ProfilePages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfilePages.swift; sourceTree = "<group>"; };
 		4AC89197189B56301F7129D1 /* Districts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Districts.swift; sourceTree = "<group>"; };
 		4E2A0EB6762B6F7651620B9D /* CommunityPortalPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityPortalPage.swift; sourceTree = "<group>"; };
+		FFB18A17E7724D4B996D9BB2 /* CommunityWebOrigin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityWebOrigin.swift; sourceTree = "<group>"; };
 		5BDBA5CA05191BAACF0A7C61 /* DistrictBuilderPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DistrictBuilderPage.swift; sourceTree = "<group>"; };
 		5E637154A6566B200622D497 /* CommunityContent */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CommunityContent; path = App/CommunityContent; sourceTree = SOURCE_ROOT; };
 		703577BC40A35ED14BE53DC9 /* ConfiguredThemeEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfiguredThemeEvents.swift; sourceTree = "<group>"; };
@@ -93,6 +96,7 @@
 		8B2E8401EA5D7DDED1D3B084 /* CommunityPortalReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityPortalReceiver.swift; sourceTree = "<group>"; };
 		8F03B53EA831B1AB6B174C42 /* ConfiguredThemeContract.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfiguredThemeContract.generated.swift; sourceTree = "<group>"; };
 		BE7A5687B914301553138DF0 /* ModerationAcceptanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModerationAcceptanceTests.swift; sourceTree = "<group>"; };
+		C34336AFFB824AA48C44845D /* SupportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SupportPage.swift; sourceTree = "<group>"; };
 		C73AC8AD50C4ACFF9CA1AB32 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C8EF1F44B86E2267521E2ECD /* WalletStoreKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletStoreKit.swift; sourceTree = "<group>"; };
 		CBF77EC5DD0CEEF307186EEC /* DistrictMapPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DistrictMapPage.swift; sourceTree = "<group>"; };
@@ -192,6 +196,8 @@
 				74A854F8A298510117954FD4 /* CommunityEntry.swift */,
 				152B75B781E3DC18FB27FB60 /* CommunityPortal.swift */,
 				4E2A0EB6762B6F7651620B9D /* CommunityPortalPage.swift */,
+				FFB18A17E7724D4B996D9BB2 /* CommunityWebOrigin.swift */,
+				C34336AFFB824AA48C44845D /* SupportPage.swift */,
 				8B2E8401EA5D7DDED1D3B084 /* CommunityPortalReceiver.swift */,
 				880904E0AADC2C06604F79B4 /* ConfiguredEventDecoder.swift */,
 				D4E721E251075C64AAB1FB31 /* ConfiguredRealtime.swift */,
@@ -375,6 +381,8 @@
 				8CEA60EBD2CC84D533DF8DFF /* CommunityEntry.swift in Sources */,
 				B1A61D395164D8632F4D0DB1 /* CommunityPortal.swift in Sources */,
 				FF284A2145CCF18A6F7650BC /* CommunityPortalPage.swift in Sources */,
+				FFB18A17E7724D4B996D9BB1 /* CommunityWebOrigin.swift in Sources */,
+				F437D21EA34D49BC8B44CA60 /* SupportPage.swift in Sources */,
 				CCA00FFD2D77328FB42D7B9C /* CommunityPortalReceiver.swift in Sources */,
 				EA304626283B44215104847D /* ConfiguredEventDecoder.swift in Sources */,
 				F42506C42718E19CCE843924 /* ConfiguredRealtime.swift in Sources */,
@@ -536,13 +544,13 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/Config/Sese.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = JPTS6M4T5B;
 				INFOPLIST_FILE = App/Config/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.sese.citycommunit;
+				PRODUCT_BUNDLE_IDENTIFIER = im.seex.sao2;
 				SDKROOT = iphoneos;
 				SESE_PUSH_ENVIRONMENT = development;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -561,7 +569,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.sese.citycommunit;
+				PRODUCT_BUNDLE_IDENTIFIER = im.seex.sao2;
 				SDKROOT = iphoneos;
 				SESE_PUSH_ENVIRONMENT = production;
 				TARGETED_DEVICE_FAMILY = 1;

@@ -227,10 +227,6 @@ final class CatalogPage: CityPage, SafetyObserving {
     }
 
     private func composeCosplay() {
-        guard cosplayLoaded else {
-            alert("Posting is unavailable right now. Pull down or try again later.")
-            return
-        }
         push(ComposeCosplayPage(api: api) { [weak self] in self?.scope = "My posts" })
     }
 

@@ -4,6 +4,7 @@ import StoreKit
 import UIKit
 
 struct WalletOffer: Decodable {
+    static let retiredProductID = "dcfaerebmpzalupy"
     let productID: String
     let diamonds: Int
 }
@@ -65,7 +66,8 @@ struct WalletLedger: Codable {
 
 enum WalletError: LocalizedError {
     case invalidCatalog, productUnavailable, paymentsRestricted, unverified, accountChanged, invalidLedger, deliveryPending, insufficientDiamonds
-    case invalidDistrictName, testCurrency, testEnvironment, busy, reconciliation, pendingApproval, outcomeUnknown, unavailable, evidenceRequired
+    case testCheckoutRecorded, externalTestOrderReview
+    case orderConsentRequired, invalidDistrictName, testCurrency, testEnvironment, busy, reconciliation, pendingApproval, outcomeUnknown, unavailable, evidenceRequired
 
     var errorDescription: String? {
         switch self {
@@ -77,6 +79,9 @@ enum WalletError: LocalizedError {
         case .invalidLedger: return "Your wallet could not be opened. Please try again."
         case .deliveryPending: return "Your purchase is awaiting delivery. Pull down to check your balance again."
         case .insufficientDiamonds: return "You do not have enough diamonds for this district."
+        case .orderConsentRequired: return "Sign in again and review how community purchases share receipts."
+        case .testCheckoutRecorded: return "Test purchase recorded. Community diamonds are unavailable in the test store."
+        case .externalTestOrderReview: return "This test order needs review before the community can confirm delivery. Keep your original order details."
         case .testEnvironment: return "This purchase is awaiting settlement in its original test environment."
         case .testCurrency: return "This local StoreKit wallet is available for purchase testing only."
         case .busy: return "Another purchase is open."
@@ -104,11 +109,11 @@ final class Wallet: NSObject {
 
     func identifyStoreKitSession() async {
         #if DEBUG && targetEnvironment(simulator)
-        guard !localStoreKitSession else { return }
-        if let result = try? await AppTransaction.shared, case .verified(let signed) = result,
-           signed.bundleID == Bundle.main.bundleIdentifier, signed.environment == .xcode {
-            localStoreKitSession = true
-        }
+        // The launch option selects an isolated test wallet before Xcode creates its first receipt.
+        // Credit and queue removal still require a purchase in a receipt signed by Xcode.
+        guard !localStoreKitSession, let url = Bundle.main.appStoreReceiptURL, let bundle = Bundle.main.bundleIdentifier,
+              let receipt = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
+        localStoreKitSession = WalletReceipt.isXcodeReceipt(for: bundle, in: receipt)
         #endif
     }
 
@@ -117,13 +122,16 @@ final class Wallet: NSObject {
     }
     let journal = WalletStore<WalletJournal>(name: "payment-journal")
     var waiting: (id: UUID, continuation: CheckedContinuation<String?, Error>)?
+    var interactionDeadline: Task<Void, Never>?
     var submittedPayments: [UUID: SKPayment] = [:]
-    var checkouts: Set<UUID> = []
+    var checkingOut = false
     var pendingCheckouts: Set<String> = []
     var transactionsInProgress = Set<ObjectIdentifier>()
     var settlingIDs = Set<String>()
     var finishRequested = Set<ObjectIdentifier>()
+    var finishingIntents: [ObjectIdentifier: UUID] = [:]
     var requestClients: [UUID: WalletStoreRequest] = [:]
+    var sendingOrders = Set<UUID>()
     var receiptRefresh: (started: Date, task: Task<Data, Error>)?
     var retryTask: Task<Void, Never>?
     var retryDeadline: Date?
@@ -136,6 +144,36 @@ final class Wallet: NSObject {
         SKPaymentQueue.default().add(self)
     }
 
+    func recoverQueuedTransactions() {
+        for transaction in SKPaymentQueue.default().transactions { handle(transaction) }
+    }
+
+    func finishDeliveredTransactionsBeforeCheckout() async throws {
+        let purchased = SKPaymentQueue.default().transactions.filter {
+            $0.transactionState == .purchased && !finishRequested.contains(ObjectIdentifier($0))
+        }
+        guard !purchased.isEmpty else { return }
+        let state = try journal.read()
+        let delivered = state.intents.values.filter { intent in
+            guard intent.matchesCurrentContract, [.finishing, .completed].contains(intent.stage) else { return false }
+            if intent.environment == "Production" { return intent.localTest != true }
+            guard intent.isRecordedTestCheckout || intent.isRecordedSandboxPurchase,
+                  let environment = intent.environment, let tid = intent.transaction else { return false }
+            let key = environment + "/" + (intent.legacy ? intent.member : intent.id).uuidString + "/" + tid
+            return intent.testReceiptDigest?.count == 32 || state.sandboxSignatures?[key]?.isEmpty == false
+        }
+        for transaction in purchased {
+            try Task.checkCancellation()
+            let token = transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:))
+            guard let tid = transaction.transactionIdentifier, delivered.contains(where: {
+                $0.transaction == tid && $0.product == transaction.payment.productIdentifier &&
+                    $0.quantity == transaction.payment.quantity && ($0.environment == "Production" || ($0.legacy ? $0.member : $0.id) == token)
+            }) else { continue }
+            handle(transaction)
+            if let verification = transactionTasks[ObjectIdentifier(transaction)] { await verification.value }
+        }
+    }
+
     func bind(_ member: UUID?) {
         let previous = account
         account = member
@@ -146,7 +184,10 @@ final class Wallet: NSObject {
             retryTask = nil
             retryDeadline = nil
         }
-        if let member { recover(for: member) }
+        if let member {
+            if previous != member { retryOrders(for: member, immediately: true) }
+            recover(for: member)
+        }
     }
 
     func recover(for member: UUID) {
@@ -165,7 +206,8 @@ final class Wallet: NSObject {
                 allowsReceiptPrompt.remove(member)
             }
             // Recover Apple transactions even when migration or one district spend needs attention.
-            for transaction in SKPaymentQueue.default().transactions { handle(transaction) }
+            retryOrders(for: member)
+            recoverQueuedTransactions()
             try await refreshBalance(for: member)
             if localStoreKitSession { await waitForCurrentTransactions(); return }
             let state = try overlay(member).read()
@@ -188,6 +230,13 @@ final class Wallet: NSObject {
             throw WalletError.invalidCatalog
         }
         return offers.sorted { $0.diamonds < $1.diamonds }
+    }
+
+    func settlementOffer(for productID: String) throws -> WalletOffer? {
+        if let current = try offers().first(where: { $0.productID == productID }) { return current }
+        // Existing receipts retain the retired 5,150-diamond product identifier.
+        guard productID == WalletOffer.retiredProductID else { return nil }
+        return WalletOffer(productID: productID, diamonds: 5150)
     }
 
     func ledger(for member: UUID) throws -> WalletLedger {
@@ -259,6 +308,7 @@ final class Wallet: NSObject {
     func edge(_ name: String, _ body: [String: Any], _ member: UUID) async throws -> [String: Any] {
         guard account == member, let api else { throw WalletError.accountChanged }
         let response = try await api.callEdge(name, body: body, account: member)
+        guard account == member else { throw WalletError.accountChanged }
         guard WalletJSON.integer(response["code"]) == 0, let data = response["data"] as? [String: Any] else {
             throw CommunityError.invalidResponse
         }
@@ -274,26 +324,18 @@ final class Wallet: NSObject {
         let store = overlay(member)
         guard try !store.read().migrated else { return }
         let old = try legacyLedger(member)
-        var evidence: [UInt64: String] = [:]
-        if !old.purchases.isEmpty {
-            let purchases = Dictionary(uniqueKeysWithValues: old.purchases.map { ($0.transactionID, $0) })
-            for await result in Transaction.all {
-                guard case .verified(let transaction) = result, let purchase = purchases[transaction.id],
-                      transaction.appAccountToken == member, transaction.appBundleID == Bundle.main.bundleIdentifier,
-                      transaction.productType == .consumable, transaction.revocationDate == nil,
-                      purchase.productID == transaction.productID else { continue }
-                evidence[transaction.id] = result.jwsRepresentation
-            }
-        }
         let purchases: [[String: Any]] = old.purchases.map {
-            var row: [String: Any] = ["transactionID": String($0.transactionID), "productID": $0.productID, "diamonds": $0.diamonds]
-            if let jws = evidence[$0.transactionID] { row["signedTransaction"] = jws }
-            return row
+            ["transactionID": String($0.transactionID), "productID": $0.productID, "diamonds": $0.diamonds]
         }
         let unlocks: [[String: Any]] = (old.districtUnlocks ?? [:]).map { ["id": $0.key, "diamonds": $0.value.diamonds] }
         let districts: [[String: Any]] = (old.builtDistricts ?? []).map { ["id": $0.id.uuidString.lowercased(), "diamonds": $0.diamonds] }
         var body: [String: Any] = ["action": "migrate", "purchases": purchases, "unlocks": unlocks, "districts": districts]
-        if !purchases.isEmpty, let proof = await Self.appEvidence() { body["signedAppTransaction"] = proof }
+        if !purchases.isEmpty, let url = Bundle.main.appStoreReceiptURL, let bundleID = Bundle.main.bundleIdentifier,
+           let receipt = try? Data(contentsOf: url, options: .mappedIfSafe), receipt.count <= 2_359_296,
+           WalletReceipt.containsAny(Set(old.purchases.map { String($0.transactionID) }), in: receipt) {
+            body["storeReceipt"] = receipt.base64EncodedString()
+            body["bundleID"] = bundleID
+        }
         let result = try await edge("district-wallet", body, member)
         let amount = try balance(result)
         try store.update { $0.migrated = true; $0.balance = amount; $0.balanceUpdatedAt = Date() }

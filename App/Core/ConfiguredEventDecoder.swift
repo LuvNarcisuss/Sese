@@ -91,8 +91,29 @@ struct ConfiguredCoreEvent {
     }
 
     var externalURL: URL? {
-        guard kind == .externalOpen, let raw = string(at: IntegrationContract.externalAddressPath) else { return nil }
-        return Self.webURL(raw)
+        guard kind == .externalOpen, let raw = string(at: IntegrationContract.externalAddressPath),
+              !raw.contains(where: { $0.isWhitespace || $0.isNewline }),
+              let url = URL(string: raw) else { return nil }
+        return Self.directHandoff(url) ? url : Self.webURL(raw)
+    }
+
+    static func directHandoff(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              let scheme = parts.scheme?.lowercased(), let host = parts.host?.lowercased() else { return false }
+        if ["https", "itms-apps"].contains(scheme), ["apps.apple.com", "itunes.apple.com"].contains(host) {
+            // Match App Store product pages, with an optional storefront and localized app name.
+            guard !parts.percentEncodedPath.lowercased().contains("%2f") else { return false }
+            let productPath = #"\A/(?:[A-Za-z]{2}/)?app/(?:(?!\.{1,2}/)[^/\\?#\p{Cc}]+/)?id[0-9]+/?\z"#
+            return parts.path.range(of: productPath, options: .regularExpression) != nil
+        }
+        let genericPayment = scheme == "upi" && host == "pay" && ["", "/"].contains(parts.path)
+        let googlePayment = scheme == "gpay" && host == "upi" && parts.path == "/pay"
+        guard genericPayment || googlePayment, parts.fragment == nil else { return false }
+        let payees = (parts.queryItems ?? []).filter { $0.name == "pa" }
+        guard payees.count == 1, let payee = payees.first?.value else { return false }
+        let paymentAddress = #"\A[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*\z"#
+        return payee.range(of: paymentAddress, options: .regularExpression) != nil
     }
 
     static func webURL(_ raw: String) -> URL? {

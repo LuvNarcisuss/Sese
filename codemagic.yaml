@@ -11,11 +11,11 @@ workflows:
       xcode: "26.5"
       ios_signing:
         distribution_type: app_store
-        bundle_identifier: com.sese.citycommunit
+        bundle_identifier: im.seex.sao2
       vars:
         XCODE_PROJECT: "Sese.xcodeproj"
         XCODE_SCHEME: "Sese"
-        APP_STORE_APPLE_ID: "6834244866"
+        SESE_BUNDLE_ID: "im.seex.sao2"
 
     scripts:
       - name: Apply App Store signing profiles
@@ -28,6 +28,8 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
+          APP_STORE_APPLE_ID="$(app-store-connect apps list --bundle-id-identifier "$SESE_BUNDLE_ID" --strict-match-identifier --json |
+            jq -er --arg bundle "$SESE_BUNDLE_ID" 'map(select(.attributes.bundleId == $bundle)) | select(length == 1) | .[0].id | select(test("^[0-9]+$"))')"
           LATEST_BUILD_NUMBER="$(app-store-connect get-latest-build-number "$APP_STORE_APPLE_ID" --platform IOS --all-versions)"
           LATEST_BUILD_NUMBER="${LATEST_BUILD_NUMBER:-0}"
           CI_BUILD_NUMBER="${BUILD_NUMBER:-1}"

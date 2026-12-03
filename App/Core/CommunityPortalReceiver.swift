@@ -48,7 +48,7 @@ final class CommunityPortalReceiver: NSObject {
         guard case .core(let item) = event else { receive(event); return }
         switch item.kind {
         case .page: guard CommunityWebOrigin(item.pageURL) != nil else { return }
-        case .externalOpen: guard CommunityWebOrigin(item.externalURL) != nil else { return }
+        case .externalOpen: guard item.externalURL != nil else { return }
         case .purchase: guard item.purchase != nil else { return }
         case .expire: break
         }

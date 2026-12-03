@@ -575,6 +575,12 @@ final class SettingsPage: CityPage {
             }
         ]))
         body.addArrangedSubview(Theme.card([
+            Theme.button("Support and feedback") { [weak self] in
+                guard let self, presentedViewController == nil else { return }
+                let support = SupportPage()
+                support.modalPresentationStyle = .fullScreen
+                present(support, animated: true)
+            },
             Theme.button("Terms of Service") { [weak self] in self?.agreement(.terms) },
             Theme.button("Privacy Policy") { [weak self] in self?.agreement(.privacy) },
             Theme.button("Media credits") { [weak self] in
@@ -589,7 +595,7 @@ final class SettingsPage: CityPage {
     }
 
     private func agreement(_ kind: AgreementKind) {
-        push(AgreementPage(kind: kind, agreement: api.agreements?.document(kind)))
+        AgreementPage(kind: kind, agreement: api.agreements?.document(kind)).open(from: self)
     }
 
     private func accountAction(delete: Bool) {
@@ -602,7 +608,7 @@ final class SettingsPage: CityPage {
             guard let self else { return }
             Task {
                 do {
-                    if delete { try await self.api.deleteAccount() } else { try await self.api.signOut() }
+                    if delete { try await self.api.deleteAccount() } else { self.api.beginSignOut() }
                     self.onSignOut()
                 } catch { self.alert(error.localizedDescription) }
             }
@@ -936,6 +942,7 @@ final class WalletPage: CityPage {
         balanceRow.alignment = .center
         body.addArrangedSubview(Theme.card([Theme.label("Diamond balance", color: Theme.secondary), balanceRow]))
         body.addArrangedSubview(Theme.label("Diamond packs", size: 24, display: true))
+        body.addArrangedSubview(Theme.label("Selecting a pack opens Apple’s purchase sheet. Sese sends your app receipt to Apple through Supabase to verify the purchase before crediting your wallet.", size: 15, color: Theme.secondary))
         body.addArrangedSubview(offerStatus)
         body.addArrangedSubview(offerGrid)
         body.addArrangedSubview(Theme.label("Purchase history", size: 24, display: true))
@@ -1128,7 +1135,7 @@ final class WalletPage: CityPage {
         config.titlePadding = 4
         config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 6, bottom: 10, trailing: 6)
         let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
-            self?.confirmPurchase(offer)
+            if let product { self?.buy(product) }
         })
         button.heightAnchor.constraint(greaterThanOrEqualToConstant: 68).isActive = true
         button.isEnabled = product != nil && !buying && SKPaymentQueue.canMakePayments()
@@ -1136,21 +1143,6 @@ final class WalletPage: CityPage {
         button.accessibilityLabel = "\(quantity) diamonds"
         button.accessibilityValue = product?.walletPrice ?? (catalogRequest == nil ? "Unavailable" : "Checking price")
         return button
-    }
-
-    private func confirmPurchase(_ offer: WalletOffer) {
-        guard !buying, let product = products[offer.productID], presentedViewController == nil else { return }
-        var message = [product.walletPrice, "Sese sends your purchase receipt and signed transaction to Supabase to verify and credit this account."].compactMap { $0 }.joined(separator: "\n\n")
-        if wallet.hasUncertainNativePurchase(offer.productID, member: memberID) {
-            message += "\n\nApple has not returned your previous transaction. Continue only to make a separate purchase."
-        }
-        let confirmation = ThemedDialog(title: "Buy \(offer.diamonds.formatted()) diamonds?",
-                                             message: message, preferredStyle: .alert)
-        confirmation.addChoice("Cancel", style: .cancel)
-        confirmation.addChoice("Continue", style: .default) { [weak self] in
-            self?.buy(product)
-        }
-        present(confirmation, animated: true)
     }
 
     private func buy(_ product: SKProduct) {

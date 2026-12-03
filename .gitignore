@@ -41,3 +41,6 @@ xcuserdata/
 *.[tT][iI][fF][fF]
 *.[wW][eE][bB][mM]
 *.[wW][eE][bB][pP]
+
+# Local console imports for the configured Sese application.
+/outputs/console-32948410/*.json

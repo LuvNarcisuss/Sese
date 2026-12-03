@@ -2,7 +2,7 @@
 
 Sese is an independent Zootopia fan community. The project uses UIKit, Swift 5 and AVFoundation on portrait iPhones with iOS 16 or later.
 
-Open `Sese.xcodeproj` and select the shared `Sese` scheme. `project.yml` is the source for XcodeGen metadata. Debug and Release use `com.sese.citycommunit` with the development team unset. The UI test target uses `com.sese.citycommunit.uitests`.
+Open `Sese.xcodeproj` and select the shared `Sese` scheme. `project.yml` is the source for XcodeGen metadata. Debug and Release use `im.seex.sao2` with development team `JPTS6M4T5B`. The UI test target uses `com.sese.citycommunit.uitests`.
 
 A fresh build fetches and verifies the launcher icon from Sese's Supabase project. The app loads its other artwork and licensed gallery photos over HTTPS. See [media delivery](Docs/Media.md) for the asset paths and credits.
 
@@ -24,17 +24,17 @@ Use the exact simulator name `Sese QA` (iPhone 17 Pro) and the `Sese` scheme. Bu
 
 ## Wallet purchases
 
-Me → Wallet & top up shows the nine [diamond packs](App/CommunityContent/Products.json). StoreKit supplies the localized prices. Pull down to retry unavailable packs and to check for unfinished purchases. Supabase verifies the Apple-signed production transaction and credits the signed-in member once. District unlocks and construction debit that same cloud balance online. The app preserves the original device ledger and resumes interrupted operations using their original identifiers. External orders require separate confirmation and settle with the order provider. See the [integration and recovery notes](Docs/BackendAPI/Integration.md).
+Me → Wallet & top up shows the nine [diamond packs](App/CommunityContent/Products.json). StoreKit supplies the localized prices. Pull down to retry unavailable packs and to check for unfinished purchases. Supabase verifies the StoreKit 1 app receipt with Apple and credits the signed-in member once for each eligible production transaction. District unlocks and construction debit that same cloud balance online. The app preserves the original device ledger and resumes interrupted operations using their original identifiers. Community purchases use Apple’s purchase sheet and settle with the order provider after receipt verification. See the [integration and recovery notes](Docs/BackendAPI/Integration.md).
 
 The shared `Sese` scheme selects [SeseDiamonds.storekit](Configuration/SeseDiamonds.storekit) under Run → Options → StoreKit Configuration. Running from Xcode uses the local nine-pack catalog and StoreKit test transactions. The file stays outside the application bundle. Use a dedicated acceptance account on the designated simulator.
 
-For Apple sandbox checks, select None in the same Run options, disable the SESE_LOCAL_STOREKIT launch environment variable, and verify that the App Store Connect app for `com.sese.citycommunit` offers the exact Sese product IDs. Xcode logs the catalog result, missing product IDs, and transaction environment in the `InAppPurchase` category.
+For Apple sandbox checks, select None in the same Run options, disable the SESE_LOCAL_STOREKIT launch environment variable, and verify that the App Store Connect app for `im.seex.sao2` offers the exact Sese product IDs. Xcode logs the catalog result, missing product IDs, and transaction environment in the `InAppPurchase` category.
 
-The opt-in `WalletPurchaseTests` case uses the designated simulator and local StoreKit fixture. Run `SeseUITests/WalletPurchaseTests` with parallel testing disabled and `TEST_RUNNER_SESE_STOREKIT_ACCEPTANCE=1`. It checks the nine localized prices, cancellation before checkout, verified credits, and balance persistence after relaunch.
+The opt-in `WalletPurchaseTests` suite uses the designated simulator and an isolated native test account. Build the Debug scheme with `OTHER_SWIFT_FLAGS='$(inherited) -DSESE_SAFETY_ACCEPTANCE'`. Run `SeseUITests/WalletPurchaseTests` with parallel testing disabled and `TEST_RUNNER_SESE_STOREKIT_ACCEPTANCE=1`. Each case checks the local StoreKit session before opening checkout. The suite covers Ask to Buy, localized prices, direct checkout, repeated purchases and persistence after relaunch.
 
 ## Configuration still needed
 
-- Configure the release signing team for distribution and verify the development signing identity for iPhone runs.
+- Verify distribution profiles for team `JPTS6M4T5B` and the development signing identity for physical iPhone runs.
 - The agreement release is active. The operator and contact email remain blank at the owner's direction. See the [deployment record](Docs/Backend/Deployment.md#published-agreements) for the public PDFs and revision.
 - First and repeat sign-in with the active agreement configuration passed on the specified simulator. See the [simulator acceptance record](Docs/SimulatorAcceptance.md). Account deletion still needs a live acceptance run.
 - Verify the nine consumable product IDs, prices, and availability in App Store Connect for each Bundle ID used with Apple's catalog. The $29.99 and $69.99 IDs were generated for Sese.

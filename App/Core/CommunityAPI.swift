@@ -229,7 +229,16 @@ final class CommunityAPI {
         client = SupabaseClient(supabaseURL: configuration.url, supabaseKey: configuration.publishableKey)
     }
 
-    func signIn() async throws -> ConfiguredBootstrapContinuation {
+    private var leavingToken: String?
+    private(set) var entrySnapshot: EntrySnapshot?
+    private(set) var restoredEntry = false
+
+    func signIn(restoring: Bool) async throws -> ConfiguredBootstrapContinuation {
+        while let leavingToken, client.auth.currentSession?.accessToken == leavingToken {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        restoredEntry = false
+        entrySnapshot = nil
         guard let agreements else { throw CommunityError.agreements }
 #if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
         if let fixture = ModerationAcceptanceFixture.shared {
@@ -240,6 +249,7 @@ final class CommunityAPI {
         guard configuration.url.absoluteString == SupabaseIntegrationContract.projectURLString else {
             throw CommunityError.configuration
         }
+        EntryPush.shared.registerAfterConsent()
         try await EntryConnection.shared.wait(for: configuration.url)
         let credential = try DeviceCredential.loadOrCreate()
         let session: Session
@@ -258,8 +268,19 @@ final class CommunityAPI {
             }
         }
         guard !session.user.isAnonymous, session.user.email == credential.email else { throw CommunityError.invalidResponse }
-        let configuration = try await bootstrapEntry(account: session.user.id, revision: agreements.revision)
+        let sessionID = try EntrySnapshot.sessionID(session.accessToken)
+        var snapshot = try await bootstrapEntry(account: session.user.id, session: sessionID, revision: agreements.revision)
+        let configuration = try snapshot.configuration().route
+        // The live route decides whether the community is available. Carry forward
+        // only the proof; the portal checks it against the new channel and exact URL.
+        if restoring, case .external = configuration {
+            let previous = try EntrySnapshot.load(account: session.user.id, session: sessionID, revision: agreements.revision)
+            snapshot.displayedPageProof = previous?.displayedPageProof
+        }
         try Task.checkCancellation()
+        try snapshot.save()
+        entrySnapshot = snapshot
+        restoredEntry = snapshot.displayedPageProof != nil
         if memberID != session.user.id {
             resetSafety()
             shortCountCache.removeAll()
@@ -268,7 +289,30 @@ final class CommunityAPI {
         return configuration
     }
 
+    func adoptNativeEntry(_ snapshot: EntrySnapshot) {
+        entrySnapshot = snapshot
+        restoredEntry = false
+        do { try snapshot.save() } catch { EntrySnapshot.clear() }
+    }
+
+    func matchesEntrySession(_ snapshot: EntrySnapshot) -> Bool {
+        guard memberID == snapshot.account, let current = client.auth.currentSession,
+              current.user.id == snapshot.account, agreements?.revision == snapshot.revision else { return false }
+        return (try? EntrySnapshot.sessionID(current.accessToken)) == snapshot.session
+    }
+
+    func rememberDisplayedPage(channel: String, address: String?) throws {
+        guard var snapshot = entrySnapshot, matchesEntrySession(snapshot) else { return }
+        let proof = address.map { snapshot.pageProof(channel: channel, address: $0) }
+        guard proof != snapshot.displayedPageProof else { return }
+        snapshot.displayedPageProof = proof
+        try snapshot.save()
+        entrySnapshot = snapshot
+    }
+
     func endExternalSession() {
+        entrySnapshot = nil
+        restoredEntry = false
         memberID = nil
         resetSafety()
         shortCountCache.removeAll()
@@ -294,11 +338,15 @@ final class CommunityAPI {
         }
     }
 
-    func signOut() async throws {
-        try await client.auth.signOut(scope: .local)
-        memberID = nil
-        resetSafety()
-        shortCountCache.removeAll()
+    func beginSignOut() {
+        guard let token = client.auth.currentSession?.accessToken, leavingToken != token else { return }
+        leavingToken = token
+        endExternalSession()
+        Task {
+            defer { if leavingToken == token { leavingToken = nil } }
+            guard client.auth.currentSession?.accessToken == token else { return }
+            try? await client.auth.signOut(scope: .local)
+        }
     }
 
     func deleteAccount() async throws {

@@ -22,15 +22,16 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+				<string>com.sese.citycommunity</string>
 			</array>
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Use the camera when you choose to share video on a community page.</string>
+	<string>Use your camera for video calls on center.hkguimao.com or to record a video attachment.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Use the microphone when you choose to share audio on a community page.</string>
+	<string>Use your microphone for calls on center.hkguimao.com or to record an attachment with sound.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose a photo or video to share in Sese.</string>
 	<key>UIApplicationSceneManifest</key>
@@ -51,7 +52,10 @@
 		</dict>
 	</dict>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UIRequiresFullScreen</key>
 	<true/>
 	<key>UISupportedInterfaceOrientations</key>

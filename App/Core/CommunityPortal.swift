@@ -1,7 +1,10 @@
 import UIKit
+import OSLog
+import SafariServices
 
 @MainActor
 final class CommunityPortal {
+    private let log = Logger(subsystem: "com.sese.citycommunit", category: "CommunityEntry")
     private weak var window: UIWindow?
     private let api: CommunityAPI
     private let wallet: Wallet
@@ -15,13 +18,20 @@ final class CommunityPortal {
     private var deadline: Task<Void, Never>?
     private var purchase: Task<Void, Never>?
     private var notices: CommunityPortalNotices?
+    private var externalRoute = false
+    private var verifyOnForeground = false
+    private var availabilityCheck: Task<Void, Never>?
+    private weak var capturePageAwaitingChannel: CommunityPortalPage?
     private var needsPage = false
     private var homeShown = false
     private var readyDocument = false
+    private var entryChannel: String?
+    private var pageToRemember: String?
     private var pendingURL: URL?
     private var overlay: UIWindow?
     private var page: CommunityPortalPage?
     private weak var dialog: ThemedDialog?
+    private weak var paymentStatus: UIView?
 
     init(window: UIWindow, api: CommunityAPI, wallet: Wallet, showHome: @escaping () -> Void,
          onExpiry: @escaping () -> Void) {
@@ -37,27 +47,30 @@ final class CommunityPortal {
         guard let member = api.memberID, let scene = window?.windowScene else { throw CommunityError.unavailable }
         self.member = member
         let attempt = generation
+        if case .external = config { externalRoute = true }
         switch config {
-        case .standalone, .nativeSupabase:
+        case .standalone:
             try Task.checkCancellation()
             revealHome()
-        case .external(let origin, _):
-            let auth = try await api.externalAuthentication(origin: origin)
+        case .external, .nativeSupabase:
+            guard let saved = try api.entrySnapshot?.configuration(),
+                  let status = saved.status, let body = saved.response else { throw CommunityError.invalidResponse }
+            let origin = EntryConnection.externalOrigin
             try Task.checkCancellation()
             guard current(attempt) else { throw CancellationError() }
-            let route = try Self.route(status: auth.status, body: auth.body)
+            let route = try Self.route(status: status, body: body)
             needsPage = route.needsPage
-            if let ticket = route.ticket {
-                try prepareTransport(origin: origin, ticket: ticket, sceneID: scene.session.persistentIdentifier, attempt: attempt)
-                transport?.connect(ticket: ticket)
-            }
-            guard needsPage else { revealHome(); return }
+            log.info("Entry configuration restored=\(self.api.restoredEntry) community=\(route.needsPage) socket=\(route.ticket != nil)")
+            guard let ticket = route.ticket else { revealHome(); return }
+            entryChannel = ticket.channel
+            try prepareTransport(origin: origin, ticket: ticket, sceneID: scene.session.persistentIdentifier, attempt: attempt)
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     if Task.isCancelled || !current(attempt) {
                         continuation.resume(throwing: CancellationError())
                     } else {
                         self.waiter = continuation
+                        self.transport?.connect(ticket: ticket)
                     }
                 }
             } onCancel: {
@@ -113,11 +126,10 @@ final class CommunityPortal {
             guard let self else { return false }
             return current(attempt) && window?.windowScene?.session.persistentIdentifier == sceneID && transport?.state == .ready
         }, authenticatedEntryAddress: { [weak self] channel in
-            guard let self, needsPage, current(attempt) else { return nil }
+            guard let self, needsPage, pendingURL == nil, page == nil, current(attempt) else { return nil }
             return transport?.authenticatedEntryAddress(for: channel)
         }, exhausted: { [weak self] in
             guard let self, current(attempt) else { return }
-            stop(error: ConfiguredRealtimeError.capacityExceeded)
             onExpiry()
         }, receive: { [weak self] in self?.handle($0) })
         var callbacks = ConfiguredRealtimeClient.Callbacks()
@@ -127,25 +139,35 @@ final class CommunityPortal {
         }
         callbacks.onReady = { [weak self] first in
             guard let self, current(attempt) else { return }
+            resumeVerifiedCapture()
             notices?.connected()
-            if first && needsPage && page == nil && pendingURL == nil { startActiveDeadline(seconds: 15) }
+            guard first else { return }
+            log.info("Community subscription attached")
+            if needsPage && page == nil && pendingURL == nil {
+                startActiveDeadline(seconds: 15)
+                if api.restoredEntry, let snapshot = api.entrySnapshot, api.matchesEntrySession(snapshot),
+                   let address = transport?.authenticatedEntryAddress(for: ticket.channel),
+                   snapshot.displayedPageProof == snapshot.pageProof(channel: ticket.channel, address: address),
+                   let url = ConfiguredCoreEvent.webURL(address), CommunityWebOrigin(url) != nil {
+                    log.info("Resuming previously displayed community page on its attached channel")
+                    pendingURL = url
+                    presentPendingPage()
+                }
+            }
+            if !needsPage {
+                revealHome()
+                let waiting = waiter
+                waiter = nil
+                waiting?.resume()
+            }
         }
         callbacks.onMessage = { [weak self] message in
             self?.receiver?.post(message, generation: attempt, sceneID: sceneID)
         }
-        transport = ConfiguredRealtimeClient(callbacks: callbacks) { [weak self] completion in
-            let refresh = Task { @MainActor [weak self] in
-                do {
-                    guard let self, current(attempt) else { throw CancellationError() }
-                    let auth = try await api.externalAuthentication(origin: origin)
-                    try Task.checkCancellation()
-                    guard current(attempt), let ticket = try Self.route(status: auth.status, body: auth.body).ticket else {
-                        throw CommunityError.invalidResponse
-                    }
-                    completion(.success(ticket))
-                } catch { completion(.failure(error)) }
-            }
-            return { refresh.cancel() }
+        transport = ConfiguredRealtimeClient(callbacks: callbacks) { completion in
+            // Reconnect this subscription with its own ticket. A new login response can name another channel.
+            completion(.success(ticket))
+            return {}
         }
     }
 
@@ -153,9 +175,106 @@ final class CommunityPortal {
         generation == attempt && member != nil && api.memberID == member
     }
 
+    func enteredBackground() {
+        verifyOnForeground = externalRoute
+        capturePageAwaitingChannel = nil
+        availabilityCheck?.cancel()
+        availabilityCheck = nil
+    }
+
+    private func resumeVerifiedCapture() {
+        guard let screen = capturePageAwaitingChannel, page === screen, current(generation),
+              let original = api.entrySnapshot, api.matchesEntrySession(original),
+              window?.windowScene?.activationState == .foregroundActive,
+              let channel = entryChannel, transport?.isAttached(to: channel) == true else { return }
+        capturePageAwaitingChannel = nil
+        screen.resumeCaptureAfterAvailabilityCheck()
+    }
+
+    private func refreshedForegroundEntry() async throws -> EntrySnapshot {
+        do {
+            return try await api.refreshEntry()
+        } catch {
+            let transient: Bool
+            if let failure = error as? URLError {
+                transient = [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
+                             .cannotFindHost, .dnsLookupFailed].contains(failure.code)
+            } else if let failure = error as? EdgeCallError {
+                transient = [502, 503, 504].contains(failure.status)
+            } else {
+                transient = false
+            }
+            guard transient else { throw error }
+            try await Task.sleep(nanoseconds: 750_000_000)
+            return try await api.refreshEntry()
+        }
+    }
+
+    private func verifyAvailability() {
+        let attempt = generation
+        availabilityCheck = Task { [weak self, weak returningPage = page] in
+            guard let self else { return }
+            defer {
+                if current(attempt) && !Task.isCancelled { availabilityCheck = nil }
+            }
+            var nativeTicket: ConfiguredRealtimeTicket?
+            do {
+                let fresh = try await refreshedForegroundEntry()
+                try Task.checkCancellation()
+                guard current(attempt), api.matchesEntrySession(fresh) else { return }
+                let configuration = try fresh.configuration()
+                if case .external = configuration.route {
+                    guard let returningPage, page === returningPage,
+                          let original = api.entrySnapshot, api.matchesEntrySession(original),
+                          let status = configuration.status, let body = configuration.response,
+                          let ticket = try Self.route(status: status, body: body).ticket,
+                          let address = ticket.authenticatedEntryAddress,
+                          CommunityWebOrigin(ConfiguredCoreEvent.webURL(address)) == returningPage.origin else { return }
+                    // A foreground probe may issue a new channel. The visible page still owns its original subscription.
+                    capturePageAwaitingChannel = returningPage
+                    resumeVerifiedCapture()
+                    return
+                }
+                api.adoptNativeEntry(fresh)
+                if let status = configuration.status, let body = configuration.response {
+                    nativeTicket = try Self.route(status: status, body: body).ticket
+                }
+                log.info("The entry service selected the native home")
+            } catch {
+                guard !Task.isCancelled, current(attempt) else { return }
+                if let failure = error as? EdgeCallError, failure.status == 401 {
+                    onExpiry()
+                    return
+                }
+                log.info("Community availability could not be confirmed after returning to the foreground")
+            }
+            let alreadyHome = homeShown
+            let waiting = waiter
+            waiter = nil
+            stop()
+            homeShown = alreadyHome
+            member = api.memberID
+            revealHome()
+            waiting?.resume()
+            if let nativeTicket, let scene = window?.windowScene {
+                do {
+                    entryChannel = nativeTicket.channel
+                    try prepareTransport(origin: EntryConnection.externalOrigin, ticket: nativeTicket,
+                                         sceneID: scene.session.persistentIdentifier, attempt: generation)
+                    transport?.connect(ticket: nativeTicket)
+                } catch { log.error("Could not attach the native home subscription") }
+            }
+        }
+    }
+
     func becameActive() {
-        guard current(generation) else { stop(); return }
+        guard current(generation) else { return }
+        if verifyOnForeground {
+            verifyOnForeground = false
+            if externalRoute { verifyAvailability() }
+        }
         transport?.applicationDidBecomeActive()
+        resumeVerifiedCapture()
         notices?.foreground()
         presentPendingPage()
         settle()
@@ -169,7 +288,14 @@ final class CommunityPortal {
 
     private func stop(error: Error) {
         generation = UUID()
+        availabilityCheck?.cancel()
+        availabilityCheck = nil
+        externalRoute = false
+        verifyOnForeground = false
+        capturePageAwaitingChannel = nil
         member = nil
+        entryChannel = nil
+        pageToRemember = nil
         transport?.stop()
         transport = nil
         receiver?.stop()
@@ -178,6 +304,7 @@ final class CommunityPortal {
         deadline = nil
         purchase?.cancel()
         purchase = nil
+        paymentStatus?.removeFromSuperview()
         notices?.stop()
         notices = nil
         dialog?.dismiss(animated: false)
@@ -203,16 +330,25 @@ final class CommunityPortal {
         case .core(let command):
             switch command.kind {
             case .expire:
-                stop()
                 onExpiry()
             case .page:
-                guard let url = command.pageURL else { return }
+                guard externalRoute, let url = command.pageURL else { return }
+                guard let channel = entryChannel else { return }
+                let raw = ConfiguredCoreEvent.value(in: command.fields, path: IntegrationContract.pageAddressPath) as? String
+                let expected = transport?.authenticatedEntryAddress(for: channel)
+                let matches = raw.flatMap { value in expected.map { value.utf8.elementsEqual($0.utf8) } } == true
+                if !matches {
+                    do { try api.rememberDisplayedPage(channel: channel, address: nil) }
+                    catch { EntrySnapshot.clear() }
+                }
+                pageToRemember = matches ? raw : nil
+                log.info("Verified community page event")
                 pendingURL = url
                 readyDocument = false
                 startActiveDeadline(seconds: 15)
                 presentPendingPage()
             case .externalOpen:
-                if let url = command.externalURL { confirmOpen(url) }
+                if let url = command.externalURL { openDestination(url) }
             case .purchase:
                 if let order = command.purchase { beginPurchase(order.sku, reference: order.reference) }
             }
@@ -260,6 +396,7 @@ final class CommunityPortal {
         screen.onDocumentReady = { [weak self, weak screen] in
             guard let self, let screen, page === screen, current(attempt) else { return }
             readyDocument = true
+            log.info("Community document ready")
             settle()
         }
         screen.onDocumentFailure = { [weak self, weak screen] in
@@ -285,11 +422,16 @@ final class CommunityPortal {
               overlay.rootViewController === page, page.viewIfLoaded?.window === overlay, page.view.isOpaque,
               !window.bounds.isEmpty, overlay.bounds.equalTo(window.bounds),
               page.view.convert(page.view.bounds, to: overlay).contains(overlay.bounds) else { return }
-        // Keep the existing scene window alive. The opaque website is already in front of its new root.
         deadline?.cancel()
         deadline = nil
-        revealHome()
         if readyDocument && page.finished {
+            // Only prepare the underlying tabs once the community document covers them.
+            revealHome()
+            if let address = pageToRemember, let channel = entryChannel {
+                pageToRemember = nil
+                do { try api.rememberDisplayedPage(channel: channel, address: address) }
+                catch { log.error("Could not save community page restoration state") }
+            }
             needsPage = false
             let waiting = waiter
             waiter = nil
@@ -314,27 +456,72 @@ final class CommunityPortal {
         guard purchase == nil, let member, let scene = window?.windowScene,
               scene.activationState == .foregroundActive else { return }
         let attempt = generation
+        paymentStatus?.removeFromSuperview()
         purchase = Task { [weak self] in
             guard let self, current(attempt), !Task.isCancelled else { return }
             defer { if current(attempt) { purchase = nil } }
-            do { try await wallet.purchaseOrder(productID: productID, reference: reference, member: member, in: scene) }
-            catch {
+            do {
+                let message = try await wallet.purchaseOrder(productID: productID, reference: reference, member: member, in: scene)
+                if let message, current(attempt), !Task.isCancelled { showPaymentStatus(message) }
+            } catch {
                 guard current(attempt), !Task.isCancelled else { return }
-                alert(title: "Purchase unavailable", message: error.localizedDescription)
+                showPaymentStatus(wallet.message(for: error))
             }
         }
     }
 
-    private func confirmOpen(_ url: URL) {
-        guard let origin = CommunityWebOrigin(url) else { return }
+    private func showPaymentStatus(_ message: String) {
+        guard let host = overlay ?? window, host.isKeyWindow, host.windowScene?.activationState == .foregroundActive else { return }
+        paymentStatus?.removeFromSuperview()
+        let label = Theme.label(message, size: 16)
+        label.accessibilityIdentifier = "community.paymentStatus"
+        let banner = Theme.card([label])
+        banner.isUserInteractionEnabled = false
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(banner)
+        let safeArea = host.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            banner.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 8),
+            banner.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor, constant: 16),
+            banner.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor, constant: -16)
+        ])
+        paymentStatus = banner
+        UIAccessibility.post(notification: .announcement, argument: message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak banner] in banner?.removeFromSuperview() }
+    }
+
+    private func openDestination(_ url: URL) {
         let attempt = generation
-        alert(title: "Open website?", message: origin.display, action: ("Open", { [weak self] in
+        let open = { [weak self] in
             guard let self, current(attempt), window?.windowScene?.activationState == .foregroundActive else { return }
             UIApplication.shared.open(url, options: [:]) { [weak self] opened in
                 guard let self, current(attempt), !opened else { return }
-                alert(title: "Website unavailable", message: "This link could not be opened.")
+                if ["upi", "gpay"].contains(url.scheme?.lowercased() ?? "") || CommunityWebOrigin(url)?.isUPICashier == true {
+                    showPaymentStatus("This iPhone could not open the payment link.")
+                } else {
+                    alert(title: "Link unavailable", message: "This iPhone could not open the link.")
+                }
             }
-        }))
+        }
+        if ConfiguredCoreEvent.directHandoff(url) { open(); return }
+        guard let origin = CommunityWebOrigin(url) else { return }
+        if origin.isUPICashier {
+            guard externalRoute, readyDocument, overlay?.isKeyWindow == true else { return }
+            open()
+            return
+        }
+        if origin.port == 443 && ["apps.apple.com", "itunes.apple.com"].contains(origin.host) {
+            // Apple also issues storefront and review URLs outside the product-page format.
+            UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { [weak self] handled in
+                guard !handled, let self, current(attempt), window?.windowScene?.activationState == .foregroundActive,
+                      var top = (overlay ?? window)?.rootViewController else { return }
+                while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+                guard top.viewIfLoaded?.window != nil, !top.isBeingDismissed else { return }
+                top.present(SFSafariViewController(url: url), animated: true)
+            }
+            return
+        }
+        alert(title: "Open website?", message: origin.display, action: ("Open", open))
     }
 
     private func alert(title: String, message: String, action: (String, () -> Void)? = nil) {

@@ -96,7 +96,7 @@ enum WalletSource: String, Codable { case local = "districtWallet", order = "com
 enum WalletStage: String, Codable { case prepared, submitted, deferred, paid, confirmed, finishing, completed, failed }
 
 struct WalletIntent: Codable {
-    static let currentContract = "com.sese.citycommunit/32948410/diamond-settlement/community-wallet-confirm-order"
+    static let currentContract = "im.seex.sao2/32948410/diamond-settlement/community-wallet-confirm-order"
     let id: UUID
     let member: UUID
     let source: WalletSource
@@ -108,13 +108,44 @@ struct WalletIntent: Codable {
     var localTest: Bool?
     var quantity = 1
     var contract = currentContract
+    var matchesCurrentContract: Bool {
+        contract == Self.currentContract || contract == "com.sese.citycommunit/32948410/diamond-settlement/community-wallet-confirm-order"
+    }
+    var externalTestOrderNeedsReview: Bool {
+        source == .order && ["Sandbox", "Xcode"].contains(environment ?? "") &&
+            (lastIssue == "test_order_review" || lastIssue == "test_recorded")
+    }
+    var isRecordedTestCheckout: Bool {
+        source == .order && testCheckoutOnly == true && stage == .completed && transaction != nil &&
+            ["Sandbox", "Xcode"].contains(environment ?? "") && acceptsEnvironment(environment ?? "") &&
+            lastIssue == "test_checkout_complete"
+    }
+    var isRecordedSandboxPurchase: Bool {
+        source == .local && environment == "Sandbox" && stage == .completed && transaction != nil &&
+            lastIssue == "test_recorded" && (checkoutEnvironment == nil || acceptsEnvironment("Sandbox"))
+    }
+    func acceptsEnvironment(_ verified: String) -> Bool {
+        if checkoutEnvironment == verified { return true }
+        return receiptCheckout == true && checkoutEnvironment == "Apple" && ["Production", "Sandbox"].contains(verified)
+    }
+    var checkoutEnvironment: String?
+    var receiptCheckout: Bool?
+    var testReceiptDigest: Data?
+    // Set when checkout starts expressly as a store test with no supplier delivery.
+    var testCheckoutOnly: Bool?
     var created = Date()
     var stage = WalletStage.prepared
     var transaction: String?
     var environment: String?
     var confirmedBalance: Int?
     var confirmedAt: Date?
+    var orderSignature: String?
+    var orderAppSignature: String?
+    var orderPacketFinalized: Bool?
+    var orderRefreshStarted: Bool?
+    var orderReadyToFinish: Bool?
     var receipt: Data?
+    var receiptBundleID: String?
     var evidenceVersion = 0
     var rejectedDigest: Data?
     var retryAfter: Date?
@@ -131,4 +162,6 @@ struct WalletUnmatched: Codable {
 struct WalletJournal: WalletStored {
     var intents: [UUID: WalletIntent] = [:]
     var unmatched: [String: WalletUnmatched] = [:]
+    // The signed sandbox record survives StoreKit queue removal, even after reinstall erased its original intent.
+    var sandboxSignatures: [String: String]?
 }

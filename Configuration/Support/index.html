@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; img-src blob:; connect-src 'none'; form-action 'none'">
+<title>Support and feedback</title>
+<style>
+:root{color-scheme:dark;font:17px -apple-system,sans-serif;background:#141026;color:#fff6e5}
+*{box-sizing:border-box}body{margin:0;padding:max(20px,env(safe-area-inset-top)) 20px max(18px,env(safe-area-inset-bottom))}
+main{max-width:36rem;margin:auto}h1{font-size:1.8rem}label{display:block;margin:1rem 0 .4rem}
+button,textarea,input{font:inherit}button{background:#302847;color:inherit;border:0;border-radius:12px;padding:12px;margin:4px 3px 4px 0}
+textarea{width:100%;padding:12px;color:inherit;background:#211c34;border:1px solid #827a93;border-radius:12px}
+.primary{background:#9af5ca;color:#151326}small{display:block;color:#d4cddf;margin:8px 0}video,audio{max-width:100%;max-height:32vh}p[role=status]{min-height:1.2em}
+</style></head><body><main>
+<button type="button" id="back">Back</button><h1>Support and feedback</h1>
+<small>To: namofagarlie@icloud.com</small>
+<label for="message">Your message</label><textarea id="message" rows="6" maxlength="4000"></textarea>
+<label for="file">Attachment (up to 5 MB)</label><input type="file" id="file" accept="audio/*,video/*,image/*,application/pdf">
+<div><button id="audio">Record audio</button><button id="video">Record video</button><button hidden id="stop">Stop recording</button></div>
+<section id="preview"></section><button hidden id="remove">Remove attachment</button>
+<p role="status" id="status"></p><button class="primary" id="compose">Compose email</button>
+</main><script>
+const el = id => document.getElementById(id);
+const limit = 5 * 1024 * 1024;
+let attachment, objectURL, recorder, tracks, timer, generation = 0, starting = false;
+const status = message => { el('status').textContent = message; };
+function clearAttachment() {
+  attachment = null; el('file').value = ''; el('preview').replaceChildren(); el('remove').hidden = true;
+  if (objectURL) URL.revokeObjectURL(objectURL); objectURL = null;
+}
+function select(file) {
+  clearAttachment(); if (!file) return;
+  if (!file.size || file.size > limit) { status('Choose a file up to 5 MB.'); return; }
+  attachment = file; el('remove').hidden = false; status(file.name);
+  const type = file.type.split('/')[0];
+  if (['audio','video','image'].includes(type)) {
+    const player = document.createElement(type === 'image' ? 'img' : type);
+    objectURL = URL.createObjectURL(file); player.src = objectURL; player.controls = true;
+    player.style.maxWidth = '100%'; player.setAttribute('playsinline',''); el('preview').append(player);
+  }
+}
+function stop() {
+  generation++; if (recorder && recorder.state !== 'inactive') recorder.stop();
+  if (tracks) tracks.getTracks().forEach(track => track.stop());
+  clearInterval(timer); tracks = null; el('stop').hidden = true;
+}
+async function record(video) {
+  if (starting || (recorder && recorder.state !== 'inactive')) return;
+  const current = ++generation; starting = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true,video});
+    if (generation !== current || document.hidden) { stream.getTracks().forEach(t => t.stop()); return; }
+    tracks = stream; const session = new MediaRecorder(stream); recorder = session;
+    let chunks = [], size = 0, seconds = 0, oversized = false;
+    session.ondataavailable = e => { size += e.data.size; if (size > limit) { oversized = true; stop(); } else chunks.push(e.data); };
+    session.onstop = () => {
+      if (recorder === session) recorder = null;
+      if (oversized) { status('Recording exceeded 5 MB. Try a shorter recording.'); return; }
+      const type = session.mimeType || (video ? 'video/mp4' : 'audio/mp4');
+      select(new File(chunks, 'Feedback.' + (type.includes('webm') ? 'webm' : video ? 'mp4' : 'm4a'), {type}));
+    };
+    session.start(500); el('stop').hidden = false; status('Recording 0 s');
+    timer = setInterval(() => { status('Recording ' + ++seconds + ' s'); if (seconds >= 60) stop(); },1000);
+  } catch { stop(); status('Recording is unavailable. You can choose an attachment instead.'); }
+  finally { starting = false; }
+}
+el('audio').onclick = () => record(false); el('video').onclick = () => record(true); el('stop').onclick = stop;
+el('file').onchange = e => select(e.target.files[0]); el('remove').onclick = () => { clearAttachment(); status(''); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
+window.addEventListener('pagehide', stop);
+el('back').onclick = () => { stop(); window.webkit.messageHandlers.feedback.postMessage({action:'close'}); };
+el('compose').onclick = async () => {
+  if (starting || recorder) { status('Stop recording first.'); return; }
+  const text = el('message').value.trim();
+  if (!text && !attachment) { status('Add a message or an attachment.'); return; }
+  const data = {action:'compose',text};
+  try {
+    if (attachment) {
+      const file = attachment; const reader = new FileReader();
+      const encoded = await new Promise((resolve,reject) => {reader.onload=()=>resolve(reader.result); reader.onerror=reject; reader.readAsDataURL(file);});
+      data.file = {name:file.name,type:file.type,bytes:encoded.split(',')[1]};
+    }
+    window.webkit.messageHandlers.feedback.postMessage(data);
+  } catch { status('The attachment could not be read.'); }
+};
+</script></body></html>

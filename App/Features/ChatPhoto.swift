@@ -8,22 +8,25 @@ enum ChatPhoto {
     static let maximumBytes = 2_097_152
 
     static func pick(from provider: NSItemProvider) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
-                guard let url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = thumbnail(from: source) else {
-                    continuation.resume(throwing: CommunityError.invalidInput("This photo could not be opened."))
-                    return
+        // Some providers vend only their registered HEIC, JPEG or PNG file representation.
+        let formats = provider.registeredContentTypes.filter { $0 != .image && $0.conforms(to: .image) } + [.image]
+        for format in formats {
+            try Task.checkCancellation()
+            let image: CGImage? = await withCheckedContinuation { continuation in
+                provider.loadFileRepresentation(forTypeIdentifier: format.identifier) { url, _ in
+                    // The provider may discard its file as soon as this callback returns.
+                    let image = url.flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
+                        .flatMap { thumbnail(from: $0) }
+                    continuation.resume(returning: image)
                 }
-                for quality in [0.84, 0.68, 0.50] {
-                    if let data = jpeg(image, quality: quality), data.count <= maximumBytes {
-                        continuation.resume(returning: data)
-                        return
-                    }
-                }
-                continuation.resume(throwing: CommunityError.invalidInput("This photo is too large to send."))
             }
+            guard let image else { continue }
+            for quality in [0.84, 0.68, 0.50] {
+                if let data = jpeg(image, quality: quality), data.count <= maximumBytes { return data }
+            }
+            throw CommunityError.invalidInput("This photo is too large to send.")
         }
+        throw CommunityError.invalidInput("This photo could not be opened. Check that it is available on this device.")
     }
 
     static func decode(_ data: Data, maximumPixelSize: Int = 1600) -> CGImage? {

@@ -1,5 +1,6 @@
 import { fail, jws, purchaseContext, remoteJSON, rpc, tx, uuid, walletEndpoint } from "../_shared/district-api.ts";
-import { productionVerifier, verifyPurchase } from "../_shared/apple-transactions.ts";
+import { bundle, receiptData, receiptPurchase, verifyAppReceipt } from "../_shared/store-receipts.ts";
+import { lookupReceiptPurchase, productionVerifier, verifyPurchase } from "../_shared/apple-transactions.ts";
 
 const confirmURL = "https://sese.huisgdd.top/community/wallet/confirm-order";
 
@@ -7,15 +8,21 @@ Deno.serve(walletEndpoint(async (member, input) => {
   const context = purchaseContext(input);
   if (input.storeEnvironment !== "Production") fail("environment_mismatch");
   const transaction = tx(input.storeTransaction);
-  const receipt = input.storeReceipt;
-  if (typeof receipt !== "string" || receipt.length < 4 || receipt.length > 3 * 1024 * 1024 ||
-      receipt.length % 4 !== 0 || !/^[A-Za-z\d+/]+={0,2}$/.test(receipt)) fail();
+  const receipt = receiptData(input.storeReceipt);
   const claim = { ...context, storeTransaction: transaction, storeEnvironment: "Production" };
   const existing = await rpc("diamond_order_claim", { ...member, body: claim, apple_verified: false });
   if (existing.verify !== true) return existing;
-  const verifier = await productionVerifier(input.signedAppTransaction);
-  const evidence = await verifyPurchase(verifier, jws(input.signedTransaction), transaction,
-    context.catalogPack as string, (context.intentID ?? member.actor) as string);
+  let evidence;
+  const token = (context.intentID ?? member.actor) as string;
+  if (input.signedTransaction !== undefined) {
+    const verifier = await productionVerifier(input.signedAppTransaction, input.signedTransaction);
+    evidence = await verifyPurchase(verifier, jws(input.signedTransaction), transaction, context.catalogPack as string, token);
+  } else {
+    const app = await verifyAppReceipt(receipt, bundle(input.bundleID));
+    if (app.environment !== "Production") fail("environment_mismatch");
+    evidence = await receiptPurchase(app, transaction, context.catalogPack as string, lookupReceiptPurchase);
+    if (evidence.accountToken !== token) fail("ownership_conflict");
+  }
   if (evidence.quantity !== context.packQuantity) fail("ownership_conflict");
   const result = await rpc("diamond_order_claim", { ...member, body: { ...claim, purchaseDate: evidence.purchaseDate }, apple_verified: true });
   if (!("dispatch" in result)) return result;

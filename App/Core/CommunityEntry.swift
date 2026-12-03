@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import Network
+import Security
 import UIKit
 import UserNotifications
 
@@ -91,7 +93,7 @@ final class EntryConnection {
         probes[origin] = nil
     }
 
-    func post(_ url: URL, origin: URL, body: [String: Any], headers: [String: String]) async throws -> (Int, [String: Any]) {
+    func post(_ url: URL, origin: URL, body: [String: Any], headers: [String: String], maximumBytes: Int = 1_048_576) async throws -> (Int, [String: Any]) {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.allHTTPHeaderFields = headers
@@ -99,12 +101,12 @@ final class EntryConnection {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         do {
             let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, http.expectedContentLength <= 1_048_576 else {
+            guard let http = response as? HTTPURLResponse, http.expectedContentLength <= maximumBytes else {
                 throw CommunityError.invalidResponse
             }
             var data = Data()
             for try await byte in bytes {
-                guard data.count < 1_048_576 else { throw CommunityError.invalidResponse }
+                guard data.count < maximumBytes else { throw CommunityError.invalidResponse }
                 data.append(byte)
             }
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -124,17 +126,14 @@ final class EntryConnection {
 final class EntryPush {
     static let shared = EntryPush()
     private var token: String?
-    private var failed = false
     private var requested = false
-    private var notice: Task<Void, Never>?
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var availableToken: String { token ?? "" }
 
     func registerAfterConsent() {
         guard !requested else { return }
         requested = true
-        failed = false
         UIApplication.shared.registerForRemoteNotifications()
-        notice = Task {
+        Task {
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
             if settings.authorizationStatus == .notDetermined {
@@ -145,40 +144,103 @@ final class EntryPush {
 
     func complete(_ data: Data?) {
         token = data?.map { String(format: "%02x", $0) }.joined()
-        failed = data == nil
-        let pending = waiters
-        waiters.removeAll()
-        pending.values.forEach { $0.resume() }
+    }
+}
+
+enum ExternalOrderConsent {
+    static let accountKey = "Sese.CommunityEntry.32948410.SignedInAccount.ReceiptTransfer.v1"
+
+    static func isAccepted(for member: UUID) -> Bool {
+        UserDefaults.standard.string(forKey: accountKey) == member.uuidString
+    }
+}
+
+struct EntrySnapshot: Codable {
+    let account: UUID
+    let session: UUID
+    let revision: String
+    let envelope: Data
+    var displayedPageProof: Data?
+
+    func pageProof(channel: String, address: String) -> Data {
+        // Length-prefix each UTF-8 field so different component boundaries cannot collide.
+        var hash = SHA256()
+        for field in [account.uuidString, session.uuidString, revision, channel, address] {
+            let bytes = Data(field.utf8)
+            hash.update(data: Data(String(bytes.count).utf8))
+            hash.update(data: Data([0]))
+            hash.update(data: bytes)
+        }
+        return Data(hash.finalize())
     }
 
-    func currentToken() async throws -> String {
-        registerAfterConsent()
-        await notice?.value
-        try Task.checkCancellation()
-        if token == nil && !failed {
-            let id = UUID()
-            let timeout = Task {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                waiters.removeValue(forKey: id)?.resume()
-            }
-            defer { timeout.cancel() }
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    if Task.isCancelled { continuation.resume() }
-                    else { waiters[id] = continuation }
-                }
-            } onCancel: {
-                Task { @MainActor in self.waiters.removeValue(forKey: id)?.resume() }
-            }
+    static func sessionID(_ token: String) throws -> UUID {
+        let parts = token.split(separator: ".")
+        guard parts.count == 3 else { throw CommunityError.invalidResponse }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
+        guard let data = Data(base64Encoded: payload),
+              let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = fields["session_id"] as? String, let session = UUID(uuidString: id) else {
+            throw CommunityError.invalidResponse
         }
-        try Task.checkCancellation()
-        return token ?? ""
+        return session
+    }
+
+    private static var item: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.sese.citycommunit.entry",
+         kSecAttrAccount as String: "current-session"]
+    }
+
+    static func load(account: UUID, session: UUID, revision: String) throws -> Self? {
+        var query = item
+        query[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let result = SecItemCopyMatching(query as CFDictionary, &value)
+        if result == errSecItemNotFound { return nil }
+        guard result == errSecSuccess, let bytes = value as? Data else { throw CommunityError.credentialStorage }
+        let snapshot = try JSONDecoder().decode(Self.self, from: bytes)
+        return snapshot.account == account && snapshot.session == session && snapshot.revision == revision ? snapshot : nil
+    }
+
+    func save() throws {
+        let attributes: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(self),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let result = SecItemUpdate(Self.item as CFDictionary, attributes as CFDictionary)
+        if result == errSecSuccess { return }
+        guard result == errSecItemNotFound,
+              SecItemAdd(Self.item.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess else {
+            throw CommunityError.credentialStorage
+        }
+    }
+
+    static func clear() { SecItemDelete(item as CFDictionary) }
+
+    @MainActor func configuration() throws -> (route: ConfiguredBootstrapContinuation, status: Int?, response: [String: Any]?) {
+        guard let fields = try JSONSerialization.jsonObject(with: envelope) as? [String: Any],
+              let route = ConfiguredBootstrapContinuation.parse(data: fields) else { throw CommunityError.invalidResponse }
+        switch route {
+        case .standalone: return (route, nil, nil)
+        case .nativeSupabase(let id):
+            guard id == EntryConnection.applicationID else { throw CommunityError.configuration }
+        case .external(let origin, let id):
+            guard origin == EntryConnection.externalOrigin, id == EntryConnection.applicationID else { throw CommunityError.configuration }
+        }
+        guard let status = ConfiguredRealtimeJSON.integer(fields["entryStatus"]),
+              let original = fields["entryResponse"] as? String,
+              let response = try JSONSerialization.jsonObject(with: Data(original.utf8)) as? [String: Any] else {
+            throw CommunityError.invalidResponse
+        }
+        guard let httpStatus = Int(exactly: status) else { throw CommunityError.invalidResponse }
+        return (route, httpStatus, response)
     }
 }
 
 extension CommunityAPI {
     private func deviceFields() async throws -> [String: Any] {
-        let push = try await EntryPush.shared.currentToken()
+        try Task.checkCancellation()
+        let push = EntryPush.shared.availableToken
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             throw CommunityError.configuration
         }
@@ -186,18 +248,17 @@ extension CommunityAPI {
                 ConfiguredWireFields.cityPushToken: push, ConfiguredWireFields.subscriptionMode: IntegrationContract.continuationMode]
     }
 
-    func bootstrapEntry(account: UUID, revision: String) async throws -> ConfiguredBootstrapContinuation {
+    func bootstrapEntry(account: UUID, session: UUID, revision: String) async throws -> EntrySnapshot {
         var fields = try await deviceFields()
         fields["agreement_revision"] = revision
+        fields["includeEntryResponse"] = true
         let envelope = try await callEdge(SupabaseIntegrationContract.bootstrapFunction, body: fields, account: account)
-        guard let result = ConfiguredBootstrapContinuation.parse(data: envelope["data"]) else { throw CommunityError.invalidResponse }
-        switch result {
-        case .standalone: break
-        case .nativeSupabase(let appID):
-            guard appID == EntryConnection.applicationID else { throw CommunityError.configuration }
-        case .external(let origin, let appID):
-            guard origin == EntryConnection.externalOrigin, appID == EntryConnection.applicationID else { throw CommunityError.configuration }
-        }
+        guard let data = envelope["data"] as? [String: Any],
+              let token = client.auth.currentSession?.accessToken,
+              try EntrySnapshot.sessionID(token) == session else { throw CommunityError.unavailable }
+        let result = EntrySnapshot(account: account, session: session, revision: revision,
+                                   envelope: try JSONSerialization.data(withJSONObject: data))
+        _ = try result.configuration()
         return result
     }
 
@@ -207,7 +268,7 @@ extension CommunityAPI {
         let url = configuration.url.appendingPathComponent("functions/v1").appendingPathComponent(name)
         let (status, envelope) = try await EntryConnection.shared.post(url, origin: configuration.url, body: body, headers: [
             "apikey": configuration.publishableKey, "Authorization": "Bearer " + auth.accessToken
-        ])
+        ], maximumBytes: name == SupabaseIntegrationContract.bootstrapFunction ? 6_400_000 : 1_048_576)
         try Task.checkCancellation()
         guard client.auth.currentSession?.user.id == account else { throw CommunityError.unavailable }
         guard (200...299).contains(status), ConfiguredRealtimeJSON.integer(envelope["code"]) == 0 else {
@@ -216,18 +277,10 @@ extension CommunityAPI {
         return envelope
     }
 
-    func externalAuthentication(origin: URL) async throws -> (status: Int, body: [String: Any]) {
-        guard origin == EntryConnection.externalOrigin, let memberID else { throw CommunityError.configuration }
-        let auth = try await client.auth.session
-        guard auth.user.id == memberID else { throw CommunityError.unavailable }
-        try await EntryConnection.shared.wait(for: origin)
-        let fields = try await deviceFields()
-        try Task.checkCancellation()
-        guard self.memberID == memberID else { throw CommunityError.unavailable }
-        let url = origin.appendingPathComponent(String(IntegrationContract.entryPath.dropFirst()))
-        let result = try await EntryConnection.shared.post(url, origin: origin, body: fields, headers: [:])
-        try Task.checkCancellation()
-        guard self.memberID == memberID else { throw CommunityError.unavailable }
-        return result
+    func refreshEntry() async throws -> EntrySnapshot {
+        guard let memberID, let agreements, let token = client.auth.currentSession?.accessToken else {
+            throw CommunityError.unavailable
+        }
+        return try await bootstrapEntry(account: memberID, session: EntrySnapshot.sessionID(token), revision: agreements.revision)
     }
 }

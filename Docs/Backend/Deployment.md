@@ -66,7 +66,7 @@ The isolated PostgreSQL harness also verified approval visibility, blocking, and
 
 ## Outstanding
 
-1. The app uses Bundle ID `com.sese.citycommunit`. The signing team is pending. Nine Sese purchase identifiers are configured locally and await confirmation against the Apple catalog.
+1. The current app uses Bundle ID `im.seex.sao2` and team `JPTS6M4T5B`. Nine Sese purchase identifiers are configured locally and await confirmation against the Apple catalog.
 2. A trusted operator reviews pending link submissions and Cosplay posts from the Supabase console. The project has no automated review service or assigned moderation staff.
 3. The November 25 hosted chat check below covers two-account text and photo delivery, outsider access and photo cleanup. The current iPhone chat UI has separate acceptance coverage. Voice and video calling require an RTC service.
 4. Production StoreKit catalog availability, device signing, and an actual purchase remain unverified. The Stage B migration makes the Supabase wallet authoritative for native purchases and district spending.
@@ -189,3 +189,11 @@ Three disposable accounts used the shipping device-provisioning, password sign-i
 - All sockets were closed. Cleanup used the app's authenticated Storage and account deletion routes. An independent database query scoped to the three account IDs returned zero accounts, profiles, messages, follows, inbox preferences and private photo objects.
 
 These checks used backend clients. They did not exercise the iPhone UI or external console. The owner supplied external origin `https://sese.huisgdd.top` and console AppID `32948410` for the Stage B integration.
+
+## StoreKit 1 receipt verification on December 3, 2026
+
+Both `district-wallet` and `diamond-settlement` version 3 were deployed to the existing Sese project. All four files in each retrieved deployment matched the submitted sources. The functions retain their existing identity checks and accept previously frozen signed orders. New client orders use the app receipt. The receipt goes to Apple for verification. Only verified production community orders can reach the supplier.
+
+Both functions returned HTTP 401 to unauthenticated requests. An isolated QA account submitted a fabricated receipt to the read-only verification action. The function returned HTTP 409 with `transaction_review`. Account cleanup returned HTTP 204. This probe did not initiate payment, settlement or supplier delivery.
+
+Migration `20261203054506` preserves the 5,150-diamond value of the retired `dcfaerebmpzalupy` product and adds the current `neiku_98` product. A production read matched all nine current amounts against the app catalog and confirmed the old product still resolves to 5,150.

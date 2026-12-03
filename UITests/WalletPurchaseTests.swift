@@ -5,33 +5,15 @@ import XCTest
 final class WalletPurchaseTests: XCTestCase {
     @MainActor
     func testLocalStoreKitPurchasesPersist() async throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["SESE_STOREKIT_ACCEPTANCE"] == "1",
-                          "Enable the local StoreKit acceptance run on the designated simulator.")
-        continueAfterFailure = false
-        let configuration = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "SeseDiamonds", withExtension: "storekit"))
-        let session = try SKTestSession(contentsOf: configuration)
-        session.resetToDefaultState()
-        session.disableDialogs = true
+        let session = try await localSession()
         defer { session.resetToDefaultState() }
-
-        let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        openWallet(in: app)
+        let app = openLocalWallet()
 
         let balance = app.staticTexts["wallet.balance"]
         var expectedBalance = try XCTUnwrap(Int(balance.label.replacingOccurrences(of: ",", with: "")))
         let originalTransactionCount = session.allTransactions().filter { $0.state == .purchased }.count
-        let tiers = [(400, "$0.99"), (800, "$1.99"), (2450, "$4.99"), (5150, "$9.99"),
+        let tiers = [(400, "$0.99"), (800, "$1.99"), (2450, "$4.99"), (2450, "$4.99"), (5150, "$9.99"),
                      (10800, "$19.99"), (16900, "$29.99"), (29400, "$49.99"), (42900, "$69.99"), (63700, "$99.99")]
-
-        let firstPack = app.buttons["wallet.package.400"]
-        await expect(firstPack, matches: "enabled == true")
-        firstPack.tap()
-        let cancel = app.otherElements["dialog.Buy 400 diamonds?"].buttons["Cancel"]
-        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
-        cancel.tap()
-        XCTAssertEqual(balance.label, formatted(expectedBalance))
-        XCTAssertEqual(session.allTransactions().filter { $0.state == .purchased }.count, originalTransactionCount)
 
         for (diamonds, price) in tiers {
             let pack = app.buttons["wallet.package.\(diamonds)"]
@@ -40,10 +22,7 @@ final class WalletPurchaseTests: XCTestCase {
             for _ in 0..<4 where !pack.isHittable { app.scrollViews.firstMatch.swipeUp() }
             XCTAssertTrue(pack.isHittable)
             pack.tap()
-            let confirmation = app.otherElements["dialog.Buy \(diamonds.formatted()) diamonds?"]
-            XCTAssertTrue(confirmation.buttons["Continue"].waitForExistence(timeout: 5))
-            XCTAssertTrue(confirmation.staticTexts[price].exists)
-            confirmation.buttons["Continue"].tap()
+            XCTAssertFalse(app.buttons["Continue"].exists)
             expectedBalance += diamonds
             await expect(balance, matches: "label == %@", value: formatted(expectedBalance))
         }
@@ -59,12 +38,73 @@ final class WalletPurchaseTests: XCTestCase {
     }
 
     @MainActor
+    func testLocalAskToBuyDecline() async throws {
+        let session = try await localSession()
+        defer { session.resetToDefaultState() }
+        let app = openLocalWallet()
+        let balance = app.staticTexts["wallet.balance"]
+        let expectedBalance = balance.label
+        let originalTransactionCount = session.allTransactions().filter { $0.state == .purchased }.count
+        let firstPack = app.buttons["wallet.package.400"]
+        await expect(firstPack, matches: "enabled == true")
+        let existingTransactions = Set(session.allTransactions().map(\.identifier))
+        session.askToBuyEnabled = true
+        guard session.askToBuyEnabled else {
+            throw NSError(domain: "SeseStoreKitAcceptance", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "StoreKit Test did not enable Ask to Buy."])
+        }
+        firstPack.tap()
+        let pending = app.staticTexts["Apple is waiting for approval."]
+        XCTAssertTrue(pending.waitForExistence(timeout: 15))
+        let request = try XCTUnwrap(session.allTransactions().first {
+            $0.pendingAskToBuyConfirmation && !existingTransactions.contains($0.identifier)
+        })
+        try session.declineAskToBuyTransaction(identifier: request.identifier)
+        session.askToBuyEnabled = false
+        await expect(pending, matches: "exists == false")
+        XCTAssertEqual(balance.label, expectedBalance)
+        XCTAssertEqual(session.allTransactions().filter { $0.state == .purchased }.count, originalTransactionCount)
+    }
+
+    @MainActor
+    private func localSession() async throws -> SKTestSession {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["SESE_STOREKIT_ACCEPTANCE"] == "1",
+                          "Enable the local StoreKit acceptance run on the designated simulator.")
+        continueAfterFailure = false
+        let configuration = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "SeseDiamonds", withExtension: "storekit"))
+        let session = try SKTestSession(contentsOf: configuration)
+        session.resetToDefaultState()
+        if #available(iOS 17, *) {
+            try await session.setSimulatedError(nil, forAPI: .purchase)
+        }
+        session.disableDialogs = true
+        guard session.disableDialogs else {
+            throw NSError(domain: "SeseStoreKitAcceptance", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Xcode must load SeseDiamonds and enable the local StoreKit Test session before checkout."])
+        }
+        return session
+    }
+
+    @MainActor
+    private func openLocalWallet() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["SESE_LOCAL_STOREKIT"] = "1"
+        app.launchArguments = ["-ModerationAcceptance", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        openWallet(in: app)
+        return app
+    }
+
+    @MainActor
     private func openWallet(in app: XCUIApplication) {
         app.launch()
+        let entry = app.buttons["entry.moderationAcceptance"]
+        guard entry.waitForExistence(timeout: 12) else {
+            XCTFail("Build with SESE_SAFETY_ACCEPTANCE to use the isolated native sign-in.")
+            return
+        }
         let consent = app.buttons["entry.consent"]
-        XCTAssertTrue(consent.waitForExistence(timeout: 15))
         if consent.value as? String == "Unchecked" { consent.tap() }
-        app.buttons["entry.oneTapSignIn"].tap()
+        entry.tap()
         let profile = app.tabBars.buttons["Me"]
         XCTAssertTrue(profile.waitForExistence(timeout: 30))
         profile.tap()

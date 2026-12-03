@@ -338,11 +338,15 @@ final class ConfiguredRealtimeClient: @unchecked Sendable {
         }
         beginConnection(ticket)
     }
-    func authenticatedEntryAddress(for channel: String) -> String? {
+    func isAttached(to channel: String) -> Bool {
         requireMain()
-        guard attached, state == .ready, let ticket, ticket.channel == channel,
-              ticket.expiresAt.map({ $0 > Date() }) ?? true else { return nil }
-        return ticket.authenticatedEntryAddress
+        guard attached, state == .ready, let ticket, ticket.channel == channel else { return false }
+        return ticket.expiresAt.map { $0 > Date() } ?? true
+    }
+
+    func authenticatedEntryAddress(for channel: String) -> String? {
+        guard isAttached(to: channel) else { return nil }
+        return ticket?.authenticatedEntryAddress
     }
 
     func stop() { requireMain(); stopInternal(reason: .stopped, state: .stopped) }
@@ -503,14 +507,15 @@ final class ConfiguredRealtimeClient: @unchecked Sendable {
                 completePublish(serial, frame.action == 1 ? .success(()) : .failure(ConfiguredRealtimeError.acknowledgementFailed))
             }
         case 6:
-            recover(.disconnected, immediately: frame.credentialRejected)
+            if frame.credentialRejected { fail(.expiredConnection) }
+            else { recover(.disconnected, immediately: false) }
         case 13:
             guard frame.channel == ticket?.channel else { diagnose("foreignDetached"); return }
             recover(.detached, immediately: false)
         case 8: stopInternal(reason: .serverClosed, state: .closed)
         case 9:
             if let channel = frame.channel, channel != ticket?.channel { diagnose("foreignError"); return }
-            if frame.credentialRejected { recover(.expiredConnection, immediately: true) }
+            if frame.credentialRejected { fail(.expiredConnection) }
             else { fail(.serverRejected) }
         case 17: beginRefresh(preserveSocket: true)
         default: diagnose("unknownControlAction")

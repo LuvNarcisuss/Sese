@@ -482,6 +482,8 @@ final class ShortsFeedPage: UIViewController, UIPageViewControllerDataSource, UI
         item.scrollEdgeAppearance = appearance
     }
 
+    var onInitialCatalog: (() -> Void)?
+
     private func loadCatalog() {
         catalogTask?.cancel()
         showState("Loading shorts…")
@@ -491,11 +493,15 @@ final class ShortsFeedPage: UIViewController, UIPageViewControllerDataSource, UI
                 guard !Task.isCancelled, let self else { return }
                 self.catalog = catalog.compactMap { HostedShort(item: $0, projectURL: api.configuration.url) }
                 self.loaded = true
+                self.onInitialCatalog?()
+                self.onInitialCatalog = nil
                 self.applyFilters()
                 self.refreshCounts()
                 self.renderSearchResults()
             } catch {
                 guard !Task.isCancelled, let self else { return }
+                self.onInitialCatalog?()
+                self.onInitialCatalog = nil
                 self.showState("Shorts could not be loaded.", retry: true)
             }
         }

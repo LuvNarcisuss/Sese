@@ -3,46 +3,183 @@ import Foundation
 import StoreKit
 import UIKit
 
+private struct ReceiptPurchase {
+    let id: UInt64
+    let productID: String
+    let purchasedQuantity: Int
+    let environment: WalletStoreEnvironment
+    let appAccountToken: UUID
+    let purchaseDate: Date
+}
+
 extension Wallet {
-    static func appEvidence() async -> String? {
-        guard let result = try? await AppTransaction.shared, case .verified = result else { return nil }
-        return result.jwsRepresentation
-    }
-
-    private func verification(_ id: String) async throws -> VerificationResult<Transaction> {
-        for await result in Transaction.unfinished {
-            guard String(result.unsafePayloadValue.id) == id else { continue }
-            guard case .verified = result else { throw WalletError.unverified }
-            return result
+    private func verifiedPurchase(_ transaction: SKPaymentTransaction, id: UInt64, bundle: String, receipt: Data,
+                                  expectedToken: UUID?, intent: WalletIntent?, member: UUID) async throws -> ReceiptPurchase {
+        let product = transaction.payment.productIdentifier
+        let quantity = transaction.payment.quantity
+        #if DEBUG && targetEnvironment(simulator)
+        if WalletReceipt.verifiedXcodePurchase(String(id), product: product, quantity: quantity, bundle: bundle, in: receipt) {
+            guard let intent, intent.member == member, !intent.legacy, expectedToken == intent.id,
+                  transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:)) == intent.id,
+                  let purchased = transaction.transactionDate else {
+                throw WalletError.unverified
+            }
+            return ReceiptPurchase(id: id, productID: product, purchasedQuantity: quantity, environment: .xcode,
+                                   appAccountToken: intent.id, purchaseDate: purchased)
         }
-        throw WalletError.evidenceRequired
+        if intent?.checkoutEnvironment == WalletStoreEnvironment.xcode.rawValue || intent?.localTest == true { throw WalletError.unverified }
+        #endif
+        var body: [String: Any] = ["action": "verifyReceipt", "storeReceipt": receipt.base64EncodedString(), "bundleID": bundle,
+                                   "storeTransaction": String(id), "catalogPack": product, "packQuantity": quantity]
+        body["intentID"] = expectedToken?.uuidString.lowercased()
+        let data = try await edge("district-wallet", body, member)
+        guard data["storeTransaction"] as? String == String(id), data["catalogPack"] as? String == product,
+              WalletJSON.integer(data["packQuantity"]) == quantity, data["bundleID"] as? String == bundle,
+              let raw = data["storeEnvironment"] as? String, let environment = WalletStoreEnvironment(rawValue: raw),
+              [.production, .sandbox].contains(environment),
+              let token = (data["appAccountToken"] as? String).flatMap(UUID.init(uuidString:)),
+              expectedToken == nil || expectedToken == token,
+              let date = WalletJSON.integer(data["purchaseDate"]), date > 0 else { throw WalletError.unverified }
+        return ReceiptPurchase(id: id, productID: product, purchasedQuantity: quantity, environment: environment,
+                               appAccountToken: token, purchaseDate: Date(timeIntervalSince1970: Double(date) / 1000))
     }
 
-    func recoverPurchased(_ transaction: SKPaymentTransaction, objectOwner: UUID?) async {
-        guard let tid = transaction.transactionIdentifier, !tid.isEmpty else {
-            if let id = objectOwner { endInteraction(id, result: .failure(WalletError.reconciliation)) }
+    private func finishRecorded(_ transaction: SKPaymentTransaction, id: String, token: UUID?, state: WalletJournal) throws -> Bool {
+        guard let token else { return false }
+        let matches = state.intents.values.filter {
+            $0.transaction == id && ($0.legacy ? $0.member : $0.id) == token &&
+                $0.product == transaction.payment.productIdentifier && $0.quantity == transaction.payment.quantity
+        }
+        guard matches.count == 1, let intent = matches.first, intent.matchesCurrentContract,
+              let environment = intent.environment,
+              intent.checkoutEnvironment == nil || intent.acceptsEnvironment(environment) else { return false }
+        if environment != "Xcode", state.intents.values.contains(where: {
+            $0.id != intent.id && $0.transaction == id && $0.environment == environment
+        }) { throw WalletError.reconciliation }
+        if environment == "Production", intent.localTest != true, [.completed, .finishing].contains(intent.stage) {
+            try finishPurchased(transaction, intent: intent)
+            return true
+        }
+        let key = environment + "/" + token.uuidString + "/" + id
+        if intent.isRecordedTestCheckout || intent.isRecordedSandboxPurchase,
+           intent.testReceiptDigest?.count == 32 || state.sandboxSignatures?[key]?.isEmpty == false {
+            if finishRequested.insert(ObjectIdentifier(transaction)).inserted { SKPaymentQueue.default().finishTransaction(transaction) }
+            let status = intent.source == .order ? WalletError.testCheckoutRecorded.localizedDescription :
+                "Test transaction recorded. No diamonds were issued."
+            endInteraction(intent.id, result: .success(status))
+            return true
+        }
+        return false
+    }
+
+    func recoverPurchased(_ transaction: SKPaymentTransaction, objectOwner: UUID?, interactionID: UUID?) async {
+        guard transaction.transactionState == .purchased, let tid = transaction.transactionIdentifier,
+              let id = UInt64(tid), String(id) == tid, transaction.payment.quantity > 0,
+              let bundle = Bundle.main.bundleIdentifier else {
+            if let id = interactionID { endInteraction(id, result: .failure(WalletError.reconciliation)) }
             return
         }
         var original: WalletIntent?
         do {
-            let verified = try await verification(tid)
-            guard case .verified(let signed) = verified, signed.productType == .consumable, signed.revocationDate == nil,
-                  signed.appBundleID == Bundle.main.bundleIdentifier, signed.productID == transaction.payment.productIdentifier,
-                  signed.purchasedQuantity == transaction.payment.quantity, signed.purchasedQuantity > 0 else { throw WalletError.unverified }
-            let environment = signed.environment.rawValue
-            let scope = signed.environment == .xcode ? (signed.appAccountToken?.uuidString ?? "unknown") : environment
-            let key = scope + "/" + tid
+            let state = try journal.read()
+            let queueToken = transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:))
+            if let objectOwner, let queueToken, objectOwner != queueToken { throw WalletError.reconciliation }
+            if try finishRecorded(transaction, id: tid, token: queueToken, state: state) { return }
+            guard let member = account else { return }
+            let token = queueToken ?? objectOwner
+            let candidate = token.flatMap { state.intents[$0] }
+            if let candidate {
+                guard candidate.member == member else { throw WalletError.accountChanged }
+                guard candidate.matchesCurrentContract, candidate.product == transaction.payment.productIdentifier,
+                      candidate.quantity == transaction.payment.quantity,
+                      candidate.transaction == nil || candidate.transaction == tid else { throw WalletError.reconciliation }
+                original = candidate
+                if waiting?.id != candidate.id, !allowsReceiptPrompt.contains(member),
+                   let date = candidate.retryAfter, date > Date() {
+                    scheduleRetry(at: date, for: member)
+                    return
+                }
+            }
+            let key = (token?.uuidString ?? member.uuidString) + "/" + tid
             guard settlingIDs.insert(key).inserted else { return }
             defer { settlingIDs.remove(key) }
-            guard let intent = try await associate(tid, signed: signed, objectOwner: objectOwner) else {
-                try markUnmatched(tid, product: signed.productID, environment: environment)
-                if let id = objectOwner { endInteraction(id, result: .failure(WalletError.reconciliation)) }
+            var receipt = try await obtainReceipt(candidate, transaction: tid, product: transaction.payment.productIdentifier,
+                                                  quantity: transaction.payment.quantity, bundle: bundle,
+                                                  purchased: transaction.transactionDate ?? .distantPast,
+                                                  interactive: allowsReceiptPrompt.contains(member))
+            let signed: ReceiptPurchase
+            do {
+                signed = try await verifiedPurchase(transaction, id: id, bundle: bundle, receipt: receipt,
+                                                    expectedToken: token, intent: candidate, member: member)
+            } catch let error as EdgeCallError where error.reason == "receipt_missing_transaction" {
+                if let candidate {
+                    try journal.update { $0.intents[candidate.id]?.rejectedDigest = Data(SHA256.hash(data: receipt)) }
+                }
+                guard account == member, allowsReceiptPrompt.contains(member) else { throw WalletError.evidenceRequired }
+                receipt = try await obtainReceipt(candidate, transaction: tid, product: transaction.payment.productIdentifier,
+                                                  quantity: transaction.payment.quantity, bundle: bundle,
+                                                  purchased: transaction.transactionDate ?? .distantPast, interactive: true,
+                                                  rejecting: Data(SHA256.hash(data: receipt)))
+                signed = try await verifiedPurchase(transaction, id: id, bundle: bundle, receipt: receipt,
+                                                    expectedToken: token, intent: candidate, member: member)
+            }
+            guard account == member else { throw WalletError.accountChanged }
+            let environment = signed.environment.rawValue
+            if signed.environment == .sandbox {
+                let linked: WalletIntent?
+                do {
+                    linked = try await associate(tid, signed: signed)
+                } catch let error as EdgeCallError where error.reason == "intent_not_found" {
+                    linked = nil
+                }
+                try finishTestOrder(transaction, signed: signed, receipt: receipt, intentID: linked?.id, interactionID: interactionID)
                 return
             }
-            guard intent.member == account else { return }
-            guard intent.contract == WalletIntent.currentContract, intent.quantity == signed.purchasedQuantity,
+            #if DEBUG && targetEnvironment(simulator)
+            if signed.environment == .xcode {
+                // On the first configuration purchase Xcode may create the signed receipt only after payment.
+                if candidate?.checkoutEnvironment == WalletStoreEnvironment.apple.rawValue {
+                    try journal.update { state in
+                        guard var stored = state.intents[signed.appAccountToken], stored.member == member, !stored.legacy,
+                              stored.receiptCheckout == true, stored.checkoutEnvironment == WalletStoreEnvironment.apple.rawValue,
+                              [.prepared, .submitted, .deferred].contains(stored.stage), stored.transaction == nil,
+                              stored.environment == nil, stored.orderPacketFinalized != true, stored.confirmedBalance == nil,
+                              stored.product == signed.productID, stored.quantity == signed.purchasedQuantity else {
+                            throw WalletError.reconciliation
+                        }
+                        stored.checkoutEnvironment = WalletStoreEnvironment.xcode.rawValue
+                        stored.localTest = true
+                        stored.testCheckoutOnly = stored.source == .order ? true : nil
+                        state.intents[stored.id] = stored
+                    }
+                    localStoreKitSession = true
+                }
+                let state = try journal.read()
+                if state.intents[signed.appAccountToken]?.source != .local {
+                    try finishTestOrder(transaction, signed: signed, receipt: receipt, intentID: signed.appAccountToken,
+                                        interactionID: interactionID)
+                    return
+                }
+            }
+            #endif
+            guard let intent = try await associate(tid, signed: signed) else {
+                try markUnmatched(tid, product: signed.productID, environment: environment)
+                if let id = interactionID { endInteraction(id, result: .failure(WalletError.reconciliation)) }
+                return
+            }
+            guard intent.matchesCurrentContract, intent.quantity == signed.purchasedQuantity,
                   intent.product == signed.productID, intent.transaction == nil || intent.transaction == tid,
-                  intent.environment == nil || intent.environment == environment else { throw WalletError.reconciliation }
+                  intent.environment == nil || intent.environment == environment,
+                  intent.checkoutEnvironment == nil || intent.acceptsEnvironment(environment) else { throw WalletError.reconciliation }
+            if signed.environment == .production, intent.localTest != true, intent.transaction == tid,
+               intent.environment == environment, [.completed, .finishing].contains(intent.stage) {
+                try finishPurchased(transaction, intent: intent)
+                return
+            }
+            guard intent.member == account else {
+                if let id = interactionID { endInteraction(id, result: .failure(WalletError.accountChanged)) }
+                return
+            }
             original = intent
             if let objectOwner, objectOwner != intent.id { endInteraction(objectOwner, result: .failure(WalletError.outcomeUnknown)) }
             try journal.update {
@@ -51,6 +188,10 @@ extension Wallet {
                 guard var stored = $0.intents[intent.id] else { throw WalletError.invalidLedger }
                 stored.transaction = tid
                 stored.environment = environment
+                if stored.source == .local, signed.environment == .production, stored.receipt != receipt {
+                    stored.receipt = receipt
+                    stored.evidenceVersion += 1
+                }
                 switch stored.stage {
                 case .completed, .confirmed, .finishing: break
                 default: stored.stage = .paid
@@ -58,12 +199,12 @@ extension Wallet {
                 $0.intents[intent.id] = stored
             }
             let newlySubmitted = waiting?.id == intent.id
-            if newlySubmitted {
-                allowsReceiptPrompt.insert(intent.member)
-                endInteraction(intent.id, result: .success("Apple confirmed your payment. Your order is awaiting delivery."))
+            if intent.source == .order && signed.environment == .production && intent.localTest != true &&
+                ![.completed, .finishing, .confirmed].contains(intent.stage) {
+                try finishExternal(transaction, intent: try record(intent.id), receipt: receipt, bundle: bundle)
+                return
             }
             submittedPayments.removeValue(forKey: intent.id)
-            defer { if newlySubmitted { allowsReceiptPrompt.remove(intent.member) } }
             var current = try record(intent.id)
             #if DEBUG && targetEnvironment(simulator)
             if signed.environment == .xcode, intent.localTest == true, intent.source == .local,
@@ -95,8 +236,7 @@ extension Wallet {
                 }
                 if let issue = current.lastIssue, !["network", "processing", "identity", "receipt", "storage"].contains(issue) { return }
             }
-            var receipt = try await obtainReceipt(current, transaction: tid, purchased: signed.purchaseDate, interactive: interactive)
-            let appProof = await Self.appEvidence()
+            let canRefreshReceipt = allowsReceiptPrompt.contains(intent.member)
             var refreshedAfterRejection = false
             var attempts = 0
             while true {
@@ -110,8 +250,7 @@ extension Wallet {
                         body["storeEnvironment"] = environment
                         body["storeTransaction"] = tid
                         body["storeReceipt"] = receipt.base64EncodedString()
-                        body["signedTransaction"] = verified.jwsRepresentation
-                        if let appProof { body["signedAppTransaction"] = appProof }
+                        body["bundleID"] = bundle
                         let data = try await self.edge("diamond-settlement", body, latest.member)
                         let amount = try self.balance(data)
                         try self.journal.update {
@@ -128,9 +267,11 @@ extension Wallet {
                     return
                 } catch let error as EdgeCallError where error.reason == "receipt_missing_transaction" {
                     try journal.update { $0.intents[intent.id]?.rejectedDigest = Data(SHA256.hash(data: receipt)) }
-                    guard !refreshedAfterRejection, interactive, attempts < 3 else { throw WalletError.evidenceRequired }
+                    guard !refreshedAfterRejection, canRefreshReceipt, attempts < 3 else { throw WalletError.evidenceRequired }
                     refreshedAfterRejection = true
-                    receipt = try await obtainReceipt(try record(intent.id), transaction: tid, purchased: signed.purchaseDate, interactive: true)
+                    receipt = try await obtainReceipt(try record(intent.id), transaction: tid, product: signed.productID,
+                                                      quantity: signed.purchasedQuantity, bundle: bundle,
+                                                      purchased: signed.purchaseDate, interactive: true)
                 } catch {
                     guard Self.transient(error), attempts < 3, account == intent.member else { throw error }
                     let delay = attempts == 1 ? 2.0 : 5.0
@@ -139,6 +280,7 @@ extension Wallet {
             }
         } catch {
             if let original {
+                endInteraction(original.id, result: .failure(error))
                 let transient = Self.transient(error)
                 let next = transient ? Date().addingTimeInterval(65 + Double.random(in: 0...8)) : nil
                 let reason: String
@@ -153,6 +295,7 @@ extension Wallet {
                 default: reason = transient ? "network" : "storage"
                 }
                 try? journal.update {
+                    guard let current = $0.intents[original.id], ![.completed, .finishing].contains(current.stage) else { return }
                     $0.intents[original.id]?.lastIssue = reason
                     $0.intents[original.id]?.retryAfter = next
                 }
@@ -160,7 +303,171 @@ extension Wallet {
                 notify(original.member)
             } else {
                 try? markUnmatched(tid, product: transaction.payment.productIdentifier, environment: nil)
-                if let id = objectOwner { endInteraction(id, result: .failure(WalletError.reconciliation)) }
+                if let member = account, Self.transient(error) {
+                    scheduleRetry(at: Date().addingTimeInterval(65), for: member)
+                }
+                if let id = interactionID { endInteraction(id, result: .failure(error)) }
+            }
+        }
+    }
+
+    private func finishTestOrder(_ transaction: SKPaymentTransaction, signed: ReceiptPurchase, receipt: Data,
+                                 intentID: UUID?, interactionID: UUID?) throws {
+        let tid = String(signed.id)
+        let environment = signed.environment.rawValue
+        let unmatchedKey = environment + "/" + tid
+        var linked: WalletIntent?
+        try journal.update { state in
+            guard let intentID, var intent = state.intents[intentID], intent.member == account, intent.matchesCurrentContract,
+                  signed.appAccountToken == (intent.legacy ? intent.member : intent.id),
+                  intent.product == signed.productID, intent.quantity == signed.purchasedQuantity,
+                  intent.transaction == nil || intent.transaction == tid,
+                  intent.environment == nil || intent.environment == environment,
+                  intent.checkoutEnvironment == nil || intent.acceptsEnvironment(environment) else {
+                if state.unmatched[unmatchedKey] == nil {
+                    state.unmatched[unmatchedKey] = WalletUnmatched(transaction: tid, environment: environment,
+                                                                    product: signed.productID, observed: Date())
+                }
+                return
+            }
+            state.unmatched.removeValue(forKey: "unknown/" + tid)
+            state.unmatched.removeValue(forKey: unmatchedKey)
+            intent.transaction = tid
+            intent.environment = environment
+            intent.testReceiptDigest = Data(SHA256.hash(data: receipt))
+            if signed.environment == .sandbox, intent.receiptCheckout == true, intent.checkoutEnvironment == "Apple", intent.source == .order {
+                intent.testCheckoutOnly = true
+            }
+            if intent.source == .order, intent.testCheckoutOnly == true, intent.acceptsEnvironment(environment) {
+                intent.stage = .completed
+                intent.lastIssue = "test_checkout_complete"
+            } else if intent.source == .order {
+                // Preserve the terminal state of older queue items and any existing delivery decision.
+                if ![.confirmed, .finishing, .completed].contains(intent.stage) {
+                    intent.stage = .paid
+                    intent.lastIssue = "test_order_review"
+                }
+            } else {
+                intent.stage = .completed
+                intent.lastIssue = "test_recorded"
+            }
+            intent.retryAfter = nil
+            state.intents[intentID] = intent
+            linked = intent
+        }
+        if let interactionID, interactionID != linked?.id {
+            endInteraction(interactionID, result: .failure(WalletError.reconciliation))
+        }
+        guard let linked else { return }
+        submittedPayments.removeValue(forKey: linked.id)
+        if linked.isRecordedTestCheckout {
+            if finishRequested.insert(ObjectIdentifier(transaction)).inserted { SKPaymentQueue.default().finishTransaction(transaction) }
+            endInteraction(linked.id, result: .success(WalletError.testCheckoutRecorded.localizedDescription))
+        } else if linked.source == .order {
+            // No provider receipt has confirmed delivery. Preserve any unfinished queue item for reconciliation.
+            endInteraction(linked.id, result: .failure(WalletError.externalTestOrderReview))
+        } else {
+            if finishRequested.insert(ObjectIdentifier(transaction)).inserted { SKPaymentQueue.default().finishTransaction(transaction) }
+            endInteraction(linked.id, result: .success("Test transaction recorded. No diamonds were issued."))
+        }
+        notify(linked.member)
+    }
+
+    private func finishExternal(_ transaction: SKPaymentTransaction, intent: WalletIntent, receipt: Data, bundle: String) throws {
+        guard let tid = intent.transaction, tid == transaction.transactionIdentifier else { throw WalletError.reconciliation }
+        if intent.orderReadyToFinish != true || settlementReceipt(for: intent) == nil {
+            // A retry must replay the exact evidence already submitted to the supplier.
+            guard intent.orderPacketFinalized != true else { throw WalletError.evidenceRequired }
+            try journal.update {
+                guard var stored = $0.intents[intent.id], stored.stage == .paid else { throw WalletError.reconciliation }
+                stored.receipt = receipt
+                stored.receiptBundleID = bundle
+                stored.orderReadyToFinish = true
+                stored.lastIssue = nil
+                stored.retryAfter = nil
+                $0.intents[intent.id] = stored
+            }
+        }
+        submittedPayments.removeValue(forKey: intent.id)
+        endInteraction(intent.id, result: .success(nil))
+        retryOrders(for: intent.member, immediately: true)
+        notify(intent.member)
+    }
+
+    private func settlementReceipt(for intent: WalletIntent) -> Data? {
+        guard let tid = intent.transaction, let receipt = intent.receipt, !receipt.isEmpty, receipt.count <= 2_359_296 else { return nil }
+        if let signature = intent.orderSignature, !signature.isEmpty {
+            // Older frozen settlement packets carry their original signed evidence and bundle identity.
+            return WalletReceipt.contains(tid, in: receipt) ? receipt : nil
+        }
+        guard let bundle = intent.receiptBundleID, bundle == Bundle.main.bundleIdentifier,
+              WalletReceipt.matches(tid, product: intent.product, quantity: intent.quantity, bundle: bundle, in: receipt) else { return nil }
+        return receipt
+    }
+
+    func retryOrders(for member: UUID, immediately: Bool = false) {
+        guard member == account, let entries = try? journal.read().intents.values else { return }
+        for intent in entries where intent.member == member && intent.source == .order &&
+            intent.matchesCurrentContract && intent.environment == "Production" && intent.stage == .paid &&
+            intent.orderReadyToFinish == true && intent.receipt != nil {
+            if let issue = intent.lastIssue, !["network", "identity", "processing", "storage"].contains(issue) { continue }
+            if !immediately, let date = intent.retryAfter, date > Date() {
+                scheduleRetry(at: date, for: member)
+                continue
+            }
+            guard sendingOrders.insert(intent.id).inserted else { continue }
+            Task { @MainActor in
+                defer { sendingOrders.remove(intent.id) }
+                guard let receipt = settlementReceipt(for: intent), let transaction = intent.transaction else {
+                    try? journal.update { $0.intents[intent.id]?.lastIssue = "receipt_review" }
+                    notify(member)
+                    return
+                }
+                var body = context(intent)
+                body["storeTransaction"] = transaction
+                body["storeEnvironment"] = intent.environment
+                body["storeReceipt"] = receipt.base64EncodedString()
+                if let signature = intent.orderSignature, !signature.isEmpty {
+                    body["signedTransaction"] = signature
+                    body["signedAppTransaction"] = intent.orderAppSignature
+                } else {
+                    body["bundleID"] = intent.receiptBundleID
+                }
+                var acknowledged = false
+                do {
+                    if intent.orderPacketFinalized != true {
+                        try journal.update { $0.intents[intent.id]?.orderPacketFinalized = true }
+                    }
+                    let data = try await edge("diamond-settlement", body, member)
+                    _ = try balance(data)
+                    acknowledged = true
+                    try journal.update {
+                        $0.intents[intent.id]?.receipt = nil
+                        $0.intents[intent.id]?.orderSignature = nil
+                        $0.intents[intent.id]?.orderAppSignature = nil
+                        $0.intents[intent.id]?.stage = .completed
+                        $0.intents[intent.id]?.lastIssue = nil
+                        $0.intents[intent.id]?.retryAfter = nil
+                    }
+                    // A queue update may be running when this independent delivery acknowledgement arrives.
+                    for queued in SKPaymentQueue.default().transactions where queued.transactionState == .purchased &&
+                        queued.transactionIdentifier == transaction && queued.payment.productIdentifier == intent.product {
+                        if let active = transactionTasks[ObjectIdentifier(queued)] { await active.value }
+                        if SKPaymentQueue.default().transactions.contains(where: { $0 === queued }) { handle(queued) }
+                    }
+                } catch {
+                    let edgeError = error as? EdgeCallError
+                    let retry = acknowledged || Self.transient(error) || edgeError?.status == 401 || account != member
+                    let date = retry ? Date().addingTimeInterval(65) : nil
+                    try? journal.update {
+                        guard $0.intents[intent.id]?.stage == .paid else { return }
+                        if acknowledged { $0.intents[intent.id]?.lastIssue = "storage" }
+                        else { $0.intents[intent.id]?.lastIssue = retry ? "network" : (edgeError?.reason ?? "reconciliation") }
+                        $0.intents[intent.id]?.retryAfter = date
+                    }
+                    if let date { scheduleRetry(at: date, for: member) }
+                }
+                notify(member)
             }
         }
     }
@@ -204,24 +511,26 @@ extension Wallet {
         }
     }
 
-    private func associate(_ tid: String, signed: Transaction, objectOwner: UUID?) async throws -> WalletIntent? {
+    private func associate(_ tid: String, signed: ReceiptPurchase) async throws -> WalletIntent? {
         let journalState = try journal.read()
         let environment = signed.environment.rawValue
-        if let bound = journalState.intents.values.first(where: {
+        let matches = journalState.intents.values.filter {
             $0.transaction == tid && $0.environment == environment && (signed.environment != .xcode || $0.id == signed.appAccountToken)
-        }) {
-            guard signed.appAccountToken == nil || signed.appAccountToken == (bound.legacy ? bound.member : bound.id) else {
+        }
+        guard matches.count <= 1 else { throw WalletError.reconciliation }
+        if let bound = matches.first {
+            guard signed.appAccountToken == (bound.legacy ? bound.member : bound.id) else {
                 throw WalletError.reconciliation
             }
             return bound
         }
-        if let token = signed.appAccountToken, let saved = journalState.intents[token] { return saved }
-        if let objectOwner, let saved = journalState.intents[objectOwner], signed.appAccountToken == nil { return saved }
-        guard let member = account, let token = signed.appAccountToken else { return nil }
-        let recovered: WalletIntent
+        let token = signed.appAccountToken
+        if let saved = journalState.intents[token] { return saved }
+        guard let member = account else { return nil }
+        var recovered: WalletIntent
         if token == member {
             // Earlier Sese versions offered only local packs and used the member UUID as the signed app account token.
-            guard try offers().contains(where: { $0.productID == signed.productID }),
+            guard try settlementOffer(for: signed.productID) != nil,
                   let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return nil }
             recovered = WalletIntent(id: UUID(), member: member, source: .local, reference: nil, product: signed.productID,
                                      installation: try DeviceCredential.installationID(), edition: edition, legacy: true,
@@ -238,15 +547,27 @@ extension Wallet {
             recovered = WalletIntent(id: id, member: member, source: source, reference: reference, product: signed.productID,
                                      installation: installation, edition: edition, legacy: false, quantity: signed.purchasedQuantity)
         }
-        try journal.update { $0.intents[recovered.id] = recovered }
+        recovered.transaction = tid
+        recovered.environment = environment
+        recovered.stage = .paid
+        try journal.update { state in
+            // Another queue callback can finish while the original reservation is being looked up.
+            if let existing = state.intents[recovered.id] {
+                guard existing.member == member, existing.product == signed.productID, existing.quantity == signed.purchasedQuantity,
+                      existing.source == recovered.source, existing.reference == recovered.reference else { throw WalletError.reconciliation }
+                recovered = existing
+            } else {
+                state.intents[recovered.id] = recovered
+            }
+        }
         return recovered
     }
 
     #if DEBUG && targetEnvironment(simulator)
-    private func commitTestPurchase(_ intent: WalletIntent, transaction: Transaction) throws {
+    private func commitTestPurchase(_ intent: WalletIntent, transaction: ReceiptPurchase) throws {
         guard intent.member == account, intent.localTest == true, intent.source == .local,
               transaction.environment == .xcode, transaction.appAccountToken == intent.id,
-              let offer = try offers().first(where: { $0.productID == intent.product }) else { throw WalletError.unverified }
+              let offer = try settlementOffer(for: intent.product) else { throw WalletError.unverified }
         let (diamonds, overflow) = offer.diamonds.multipliedReportingOverflow(by: intent.quantity)
         guard !overflow else { throw WalletError.invalidLedger }
         try testStore(intent.member).update { state in
@@ -264,13 +585,13 @@ extension Wallet {
     }
     #endif
 
-    private func commitDelivery(_ intent: WalletIntent, transaction: Transaction) throws {
+    private func commitDelivery(_ intent: WalletIntent, transaction: ReceiptPurchase) throws {
         guard let confirmedBalance = intent.confirmedBalance else { throw WalletError.invalidLedger }
         let store = overlay(intent.member)
         let existing = try ledger(for: intent.member).purchases.contains { $0.transactionID == transaction.id }
         var purchase: WalletPurchase?
         if intent.source == .local, !existing {
-            guard let offer = try offers().first(where: { $0.productID == intent.product }) else { throw WalletError.invalidCatalog }
+            guard let offer = try settlementOffer(for: intent.product) else { throw WalletError.invalidCatalog }
             let (diamonds, overflow) = offer.diamonds.multipliedReportingOverflow(by: intent.quantity)
             guard !overflow else { throw WalletError.invalidLedger }
             purchase = WalletPurchase(transactionID: transaction.id, productID: intent.product, diamonds: diamonds, date: transaction.purchaseDate)
@@ -283,6 +604,7 @@ extension Wallet {
                 $0.balanceUpdatedAt = intent.confirmedAt
             }
         }
+        retryOrders(for: intent.member, immediately: true)
         notify(intent.member)
     }
 
@@ -296,15 +618,21 @@ extension Wallet {
             $0.intents[intent.id]?.receipt = nil
         }
         finishRequested.insert(key)
+        finishingIntents[key] = intent.id
         SKPaymentQueue.default().finishTransaction(transaction)
+        endInteraction(intent.id, result: .success(nil))
         notify(intent.member)
     }
 
-    private func obtainReceipt(_ intent: WalletIntent, transaction: String, purchased: Date, interactive: Bool) async throws -> Data {
+    private func obtainReceipt(_ intent: WalletIntent?, transaction: String, product: String, quantity: Int,
+                               bundle: String, purchased: Date, interactive: Bool, rejecting: Data? = nil) async throws -> Data {
         func eligible(_ data: Data) -> Bool {
-            Data(SHA256.hash(data: data)) != intent.rejectedDigest && WalletReceipt.contains(transaction, in: data)
+            guard data.count <= 2_359_296 else { return false }
+            let digest = Data(SHA256.hash(data: data))
+            return digest != intent?.rejectedDigest && digest != rejecting &&
+                WalletReceipt.matches(transaction, product: product, quantity: quantity, bundle: bundle, in: data)
         }
-        if let saved = intent.receipt, eligible(saved) { return saved }
+        if let saved = intent?.receipt, eligible(saved) { return saved }
         let data: Data
         if let current = try? Self.readReceipt(), eligible(current) { data = current }
         else {
@@ -322,11 +650,6 @@ extension Wallet {
                 data = try await refresh.value
             }
             guard eligible(data) else { throw WalletError.evidenceRequired }
-        }
-        try journal.update {
-            guard $0.intents[intent.id]?.stage == .paid else { throw WalletError.deliveryPending }
-            $0.intents[intent.id]?.receipt = data
-            $0.intents[intent.id]?.evidenceVersion += 1
         }
         return data
     }
@@ -350,23 +673,23 @@ extension Wallet {
         }
     }
 
-    func hasUncertainNativePurchase(_ product: String, member: UUID) -> Bool {
-        (try? journal.read().intents.values.contains {
-            $0.source == .local && $0.member == member && $0.product == product && $0.stage == .submitted
-        }) ?? false
-    }
-
     func pendingStatus(for member: UUID) throws -> String? {
         let state = try journal.read()
         let intents = state.intents.values.filter { $0.member == member }
+        if intents.contains(where: { $0.externalTestOrderNeedsReview }) {
+            return WalletError.externalTestOrderReview.localizedDescription
+        }
         if intents.contains(where: { $0.lastIssue == "environment_mismatch" }) {
             return "A sandbox purchase is awaiting settlement in its test environment. Your production balance is unchanged."
         }
-        if intents.contains(where: { ["transaction_review", "reconciliation", "migration_review", "ownership_conflict", "upstream_declined", "verification", "historical_evidence_required"].contains($0.lastIssue ?? "") }) {
+        if intents.contains(where: { ["receipt_review", "transaction_review", "reconciliation", "migration_review", "ownership_conflict", "upstream_declined", "verification", "historical_evidence_required"].contains($0.lastIssue ?? "") }) {
             return "A purchase needs review. Keep your App Store transaction details for support."
         }
         if intents.contains(where: { $0.stage == .paid || $0.stage == .confirmed }) { return WalletError.deliveryPending.localizedDescription }
         if intents.contains(where: { $0.stage == .deferred }) { return WalletError.pendingApproval.localizedDescription }
+        if intents.contains(where: { $0.source == .local && $0.stage == .submitted }) {
+            return "Apple has not returned a previous transaction. Check your purchase history before selecting that pack again."
+        }
         if !state.unmatched.isEmpty { return "An App Store transaction on this iPhone needs its original account or order details." }
         return nil
     }

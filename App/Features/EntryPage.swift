@@ -32,7 +32,7 @@ final class EntryPage: UIViewController {
         let brand = Theme.label(appName, size: 21, color: Theme.mint, display: true)
         let stack = Theme.stack([brand, title, subtitle], spacing: 10)
         if mode == .welcome {
-            let disclosure = Theme.label("Sese sends the app version, an installation ID and the available push token to sese.huisgdd.top through Supabase. External sign-in sends them again from this iPhone.", size: 14, color: Theme.secondary)
+            let disclosure = Theme.label("For sign-in, Sese sends the app version, installation ID and available push token to sese.huisgdd.top through Supabase. Calls on center.hkguimao.com use your camera and microphone with your permission. Supabase sends your App Store receipt to Apple to verify purchases. For a verified community purchase, Sese also sends the sign-in service the version, installation ID, transaction ID, any order number and receipt. The receipt may include other purchases in this app.", size: 14, color: Theme.secondary)
             disclosure.numberOfLines = 0
             stack.addArrangedSubview(disclosure)
             stack.addArrangedSubview(makeConsentRow())
@@ -108,7 +108,7 @@ final class EntryPage: UIViewController {
         consentBox = box
 
         let text = Theme.stack([
-            Theme.label("I agree to this sign-in and the", size: 16),
+            Theme.label("I agree to these data transfers and the", size: 16),
             makeAgreementLinks()
         ], spacing: 0)
         consentText = text
@@ -132,7 +132,7 @@ final class EntryPage: UIViewController {
     private func openAgreement(_ kind: AgreementKind) {
         guard navigationController?.topViewController === self else { return }
         let page = AgreementPage(kind: kind, agreement: api?.agreements?.document(kind))
-        navigationController?.pushViewController(page, animated: true)
+        page.open(from: self)
     }
 
     private func beginSignIn() {
@@ -218,11 +218,27 @@ final class AgreementPage: UIViewController {
 
     required init?(coder: NSCoder) { return nil }
 
+    func open(from presenter: UIViewController) {
+        guard presenter.presentedViewController == nil else { return }
+        if kind == .privacy {
+            modalPresentationStyle = .pageSheet
+            sheetPresentationController?.detents = [.medium(), .large()]
+            sheetPresentationController?.prefersGrabberVisible = true
+            presenter.present(self, animated: true)
+        } else {
+            presenter.navigationController?.pushViewController(self, animated: true)
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.ink
         let title = Theme.label(kind.title, size: 27, display: true)
-        let back = Theme.icon("back", label: "Back") { [weak self] in self?.navigationController?.popViewController(animated: true) }
+        let back = Theme.icon("back", label: kind == .privacy ? "Close" : "Back") { [weak self] in
+            guard let self else { return }
+            if presentingViewController != nil { dismiss(animated: true) }
+            else { navigationController?.popViewController(animated: true) }
+        }
         let header = Theme.stack([back, title], axis: .horizontal)
         header.alignment = .center
         let pdf = PDFView()
