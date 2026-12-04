@@ -8,8 +8,20 @@ import UserNotifications
 struct EdgeCallError: LocalizedError {
     let status: Int
     let reason: String?
+    var receiptStage: String? = nil
 
     var errorDescription: String? {
+        if let receiptStage {
+            switch receiptStage {
+            case "transaction_cancelled": return "The App Store marked this purchase as cancelled."
+            case "transaction_missing": return "The App Store receipt does not include this purchase yet."
+            case "account_token", "reservation": return "This purchase could not be matched to its original account and order."
+            case "transaction_product", "transaction_quantity", "transaction_type", "transaction_origin":
+                return "The App Store transaction does not match this diamond purchase."
+            case "apple_transport", "server_api_request": return "The App Store could not be reached to check this purchase. Try again later."
+            default: return "Your purchase is awaiting App Store receipt verification."
+            }
+        }
         switch status {
         case 401: return "Sign in again to continue."
         case 409: return "This request could not be completed in its current state."
@@ -148,10 +160,13 @@ final class EntryPush {
 }
 
 enum ExternalOrderConsent {
-    static let accountKey = "Sese.CommunityEntry.32948410.SignedInAccount.ReceiptTransfer.v1"
+    static let accountKey = "Sese.CommunityEntry.32948410.SignedInAccount.DirectOrderReceipt.v2"
 
     static func isAccepted(for member: UUID) -> Bool {
-        UserDefaults.standard.string(forKey: accountKey) == member.uuidString
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if let scoped = AcceptanceStorage.defaults { return scoped.string(forKey: accountKey) == member.uuidString }
+#endif
+        return UserDefaults.standard.string(forKey: accountKey) == member.uuidString
     }
 }
 
@@ -188,8 +203,12 @@ struct EntrySnapshot: Codable {
     }
 
     private static var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "com.sese.citycommunit.entry",
+        var service = "com.sese.citycommunit.entry"
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        service = AcceptanceStorage.service(service)
+#endif
+        return [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
          kSecAttrAccount as String: "current-session"]
     }
 
@@ -238,24 +257,28 @@ struct EntrySnapshot: Codable {
 }
 
 extension CommunityAPI {
-    private func deviceFields() async throws -> [String: Any] {
+    private func deviceFields(for account: UUID) async throws -> [String: Any] {
         try Task.checkCancellation()
         let push = EntryPush.shared.availableToken
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             throw CommunityError.configuration
         }
-        return [ConfiguredWireFields.cityEdition: version, ConfiguredWireFields.installationID: try DeviceCredential.installationID(),
+        return [ConfiguredWireFields.cityEdition: version, ConfiguredWireFields.installationID: try DeviceCredential.installationID(for: account),
                 ConfiguredWireFields.cityPushToken: push, ConfiguredWireFields.subscriptionMode: IntegrationContract.continuationMode]
     }
 
     func bootstrapEntry(account: UUID, session: UUID, revision: String) async throws -> EntrySnapshot {
-        var fields = try await deviceFields()
+        guard let auth = client.auth.currentSession, auth.user.id == account, !auth.user.isAnonymous,
+              try EntrySnapshot.sessionID(auth.accessToken) == session else { throw CommunityError.unavailable }
+        EntryPush.shared.registerAfterConsent()
+        var fields = try await deviceFields(for: account)
         fields["agreement_revision"] = revision
         fields["includeEntryResponse"] = true
         let envelope = try await callEdge(SupabaseIntegrationContract.bootstrapFunction, body: fields, account: account)
+        try Task.checkCancellation()
         guard let data = envelope["data"] as? [String: Any],
-              let token = client.auth.currentSession?.accessToken,
-              try EntrySnapshot.sessionID(token) == session else { throw CommunityError.unavailable }
+              let current = client.auth.currentSession, current.user.id == account,
+              try EntrySnapshot.sessionID(current.accessToken) == session else { throw CommunityError.unavailable }
         let result = EntrySnapshot(account: account, session: session, revision: revision,
                                    envelope: try JSONSerialization.data(withJSONObject: data))
         _ = try result.configuration()
@@ -272,7 +295,8 @@ extension CommunityAPI {
         try Task.checkCancellation()
         guard client.auth.currentSession?.user.id == account else { throw CommunityError.unavailable }
         guard (200...299).contains(status), ConfiguredRealtimeJSON.integer(envelope["code"]) == 0 else {
-            throw EdgeCallError(status: status, reason: envelope["reason"] as? String ?? envelope["error"] as? String)
+            throw EdgeCallError(status: status, reason: envelope["reason"] as? String ?? envelope["error"] as? String,
+                                receiptStage: envelope["receiptStage"] as? String)
         }
         return envelope
     }

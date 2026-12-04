@@ -21,6 +21,20 @@ final class CommunityPortalPage: UIViewController, WKNavigationDelegate, WKUIDel
     var onDocumentFailure: (() -> Void)?
     var isCurrent: (() -> Bool)?
     private let browser: WKWebView
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+    private let walletReadback = UIView(frame: CGRect(x: 1, y: 1, width: 2, height: 2))
+
+    @objc private func updateWalletReadback() {
+        let wallet = Wallet.shared
+        guard let readback = wallet.verifiedAcceptanceBalance,
+              readback.member == wallet.account, readback.member == wallet.api?.memberID,
+              let host = wallet.api?.configuration.url.host else {
+            walletReadback.accessibilityValue = nil
+            return
+        }
+        walletReadback.accessibilityValue = "\(host)/\(readback.member.uuidString.lowercased())/\(readback.amount)"
+    }
+#endif
     private let isPopup: Bool
     private weak var popup: CommunityPortalPage?
     private var onPopupWebsite: ((URL) -> Void)?
@@ -101,6 +115,19 @@ final class CommunityPortalPage: UIViewController, WKNavigationDelegate, WKUIDel
             item.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(item)
         }
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if AcceptanceStorage.scope != nil && !isPopup {
+            walletReadback.isUserInteractionEnabled = false
+            walletReadback.isAccessibilityElement = true
+            walletReadback.accessibilityLabel = "Cloud wallet response"
+            walletReadback.accessibilityIdentifier = "qa.walletResponse"
+            walletReadback.accessibilityTraits = .staticText
+            view.addSubview(walletReadback)
+            NotificationCenter.default.addObserver(self, selector: #selector(updateWalletReadback),
+                                                   name: Wallet.didChange, object: Wallet.shared)
+            updateWalletReadback()
+        }
+#endif
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             browser.topAnchor.constraint(equalTo: view.topAnchor), browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -133,6 +160,10 @@ final class CommunityPortalPage: UIViewController, WKNavigationDelegate, WKUIDel
         if isPopup && isBeingDismissed { stop() }
     }
     override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); onVisible?() }
+
+    func isPresentingEntry(_ url: URL) -> Bool {
+        !stopped && navigation != nil && entry.absoluteString.utf8.elementsEqual(url.absoluteString.utf8)
+    }
 
     private func loadEntry() {
         guard !stopped else { return }

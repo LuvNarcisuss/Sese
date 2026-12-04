@@ -5,8 +5,8 @@ import XCTest
 final class PullRefreshAcceptanceTests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
-    func testShortsRefreshOrderAndContinuousPaging() {
-        let app = signedInApp()
+    func testShortsRefreshOrderAndContinuousPaging() throws {
+        let app = try signedInApp()
         let title = app.staticTexts["shorts.title"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 20))
         let first = title.label
@@ -52,7 +52,7 @@ final class PullRefreshAcceptanceTests: XCTestCase {
     }
 
     func testSingleFilteredShortKeepsPlayingOnRefresh() throws {
-        let app = signedInApp()
+        let app = try signedInApp()
         app.buttons["Search shorts"].tap()
         let results = app.scrollViews["shorts.search.results"]
         results.buttons["Clips"].tap()
@@ -80,7 +80,7 @@ final class PullRefreshAcceptanceTests: XCTestCase {
     }
 
     func testShortsPublisherSearchAndCommentsRefresh() throws {
-        let app = signedInApp()
+        let app = try signedInApp()
         refresh(app, on: app, name: "Shorts")
         refresh(app, on: app, name: "Shorts repeated")
         app.buttons["shorts.publisher"].tap()
@@ -150,8 +150,8 @@ final class PullRefreshAcceptanceTests: XCTestCase {
         XCTAssertTrue(app.buttons["shorts.like"].isHittable)
     }
 
-    func testDistrictMapAndPlacesRefresh() {
-        let app = signedInApp()
+    func testDistrictMapAndPlacesRefresh() throws {
+        let app = try signedInApp()
         app.tabBars.buttons["Districts"].tap()
         refresh(app, name: "Districts")
         app.buttons["Explore district"].tap()
@@ -165,8 +165,8 @@ final class PullRefreshAcceptanceTests: XCTestCase {
         refresh(app, name: "Districts return")
     }
 
-    func testCosplayChatsAndMembersRefresh() {
-        let app = signedInApp()
+    func testCosplayChatsAndMembersRefresh() throws {
+        let app = try signedInApp()
         app.tabBars.buttons["Cosplay"].tap()
         refresh(app, name: "Cosplay all")
         for scope in ["My posts", "Community", "Cosplay Look"] {
@@ -203,7 +203,7 @@ final class PullRefreshAcceptanceTests: XCTestCase {
         let configuration = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "SeseDiamonds", withExtension: "storekit"))
         let store = try SKTestSession(contentsOf: configuration)
         let transactionCount = store.allTransactions().count
-        let app = signedInApp()
+        let app = try signedInApp()
         app.tabBars.buttons["Me"].tap()
         XCTAssertTrue(app.buttons["Wallet & top up"].waitForExistence(timeout: 15))
         refresh(app, name: "Me shorts")
@@ -234,16 +234,11 @@ final class PullRefreshAcceptanceTests: XCTestCase {
         return image.cropping(to: region).flatMap { UIImage(cgImage: $0).pngData() }
     }
 
-    private func signedInApp() -> XCUIApplication {
+    private func signedInApp() throws -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let entry = app.buttons["entry.oneTapSignIn"]
-        if entry.waitForExistence(timeout: 8) {
-            let consent = app.buttons["entry.consent"]
-            if consent.value as? String == "Unchecked" { consent.tap() }
-            entry.tap()
-        }
+        try app.enterConfiguredAccount()
         XCTAssertTrue(app.buttons["shorts.like"].waitForExistence(timeout: 25))
         return app
     }

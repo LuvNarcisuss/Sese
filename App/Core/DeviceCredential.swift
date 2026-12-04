@@ -12,12 +12,38 @@ struct DeviceCredential {
     }
 
     private static var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "\(Bundle.main.bundleIdentifier ?? "com.sese.citycommunit").device-sign-in",
+        var service = "\(Bundle.main.bundleIdentifier ?? "com.sese.citycommunit").device-sign-in"
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        service = AcceptanceStorage.service(service)
+#endif
+        return [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
          kSecAttrAccount as String: "device-credential"]
     }
 
-    static func loadOrCreate() throws -> Self {
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+    static func installStagedAcceptanceCredential() throws {
+        guard let scope = AcceptanceStorage.scope else { return }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("SeseLiveLegacy-" + scope + ".json")
+        let data: Data
+        do { data = try Data(contentsOf: file) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        let seed = try JSONDecoder().decode(AcceptanceStorage.LegacySeed.self, from: data)
+        guard seed.installationID.uuidString.lowercased() == scope, let bytes = seed.bytes,
+              try storedInstallation(keyName: "installation-id", initial: scope) == scope else {
+            throw CommunityError.credentialStorage
+        }
+        var key = item
+        key[kSecValueData as String] = bytes
+        key[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(key as CFDictionary, nil)
+        guard status == errSecSuccess || status == errSecDuplicateItem,
+              try existing()?.password == seed.deviceSeedHex else { throw CommunityError.credentialStorage }
+        try FileManager.default.removeItem(at: file)
+    }
+#endif
+
+    static func existing() throws -> Self? {
         var query = item
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -28,26 +54,25 @@ struct DeviceCredential {
             return credential(from: data)
         }
         guard lookup == errSecItemNotFound else { throw CommunityError.credentialStorage }
-
-        var bytes = Data(count: 32)
-        let randomStatus = bytes.withUnsafeMutableBytes { buffer in
-            guard let address = buffer.baseAddress else { return errSecParam }
-            return SecRandomCopyBytes(kSecRandomDefault, buffer.count, address)
-        }
-        guard randomStatus == errSecSuccess else { throw CommunityError.credentialStorage }
-
-        var insertion = item
-        insertion[kSecValueData as String] = bytes
-        insertion[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let added = SecItemAdd(insertion as CFDictionary, nil)
-        if added == errSecDuplicateItem { return try loadOrCreate() }
-        guard added == errSecSuccess else { throw CommunityError.credentialStorage }
-        return credential(from: bytes)
+        return nil
     }
 
     static func installationID() throws -> String {
+        try storedInstallation(keyName: "installation-id")
+    }
+
+    static func installationID(for account: UUID) throws -> String {
+        try storedInstallation(keyName: "installation-id." + account.uuidString.lowercased())
+    }
+
+    static func preserveLegacyInstallation(for account: UUID) throws {
+        let previous = try installationID()
+        _ = try storedInstallation(keyName: "installation-id." + account.uuidString.lowercased(), initial: previous)
+    }
+
+    private static func storedInstallation(keyName: String, initial: String? = nil) throws -> String {
         var key = item
-        key[kSecAttrAccount as String] = "installation-id"
+        key[kSecAttrAccount as String] = keyName
         var query = key
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -62,7 +87,7 @@ struct DeviceCredential {
             return text
         }
         if let existing = try read() { return existing }
-        let id = UUID().uuidString.lowercased()
+        let id = initial ?? UUID().uuidString.lowercased()
         key[kSecValueData as String] = Data(id.utf8)
         key[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(key as CFDictionary, nil)

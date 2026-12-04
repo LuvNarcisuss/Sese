@@ -49,11 +49,23 @@ Deno.serve(async (request: Request) => {
 
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(credential)));
     const alias = Array.from(digest.slice(0, 24), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const email = `${alias}@${accountDomain}`;
+    // Let Auth verify an existing account and reject an alias retired by linking.
+    // An older client must not provision a new identity for that credential.
+    const check = await fetch(`${projectUrl}/rest/v1/rpc/device_alias_status`, {
+      method: "POST", headers, body: JSON.stringify({ candidate_alias: email }),
+      redirect: "error", signal: AbortSignal.timeout(4500),
+    });
+    if (!check.ok) return reply(503);
+    const state = await check.json();
+    if (state === "linked") return reply(410);
+    if (state === "registered") return reply(204);
+    if (state !== "available") return reply(503);
     const created = await fetch(`${projectUrl}/auth/v1/admin/users`, {
       method: "POST",
       headers,
       body: JSON.stringify({
-        email: `${alias}@${accountDomain}`,
+        email,
         password: credential,
         email_confirm: true,
         app_metadata: { sign_in_method: "device" },

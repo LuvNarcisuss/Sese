@@ -1,4 +1,4 @@
-const projectOrigin = "https://ujclifehtfrxtrijlaia.supabase.co";
+const projectOrigin = "https://yypzjpoclkaoxpnawuoj.supabase.co";
 type ConsoleBinding = { origin: string; appID: string };
 function consoleBinding(): ConsoleBinding | null {
   // A deployment without an external console returns the native empty configuration.
@@ -58,15 +58,15 @@ Deno.serve(async (request: Request) => {
   const key = Deno.env.get("SUPABASE_ANON_KEY");
   if (!key || Deno.env.get("SUPABASE_URL") !== projectOrigin) return reply(503, 503, "Configuration unavailable");
   try {
-    const result = await fetch(projectOrigin + "/rest/v1/rpc/bootstrap", {
+    const result = await fetch(projectOrigin + "/rest/v1/rpc/bootstrap_community_entry", {
       method: "POST", headers: { apikey: key, Authorization: jwt, "Content-Type": "application/json" },
       body: JSON.stringify({ agreement_revision: input.agreement_revision }), redirect: "error",
       signal: AbortSignal.timeout(8000),
     });
     if (!result.ok) return reply(result.status === 401 || result.status === 403 ? result.status : 502, 1, "Account entry failed");
-    const record = JSON.parse(await readText(result.body, 2048));
-    if (record?.code !== 0 || !record.data || Array.isArray(record.data) ||
-        typeof record.data !== "object") return reply(502, 2, "Account entry failed");
+    const native = JSON.parse(await readText(result.body, 2048));
+    if (typeof native !== "boolean") return reply(502, 2, "Account entry failed");
+    if (native) return reply(200, 0, "ok", {});
 
     const console = consoleBinding();
     if (!console) return reply(200, 0, "ok", {});

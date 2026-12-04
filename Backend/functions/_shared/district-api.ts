@@ -1,4 +1,4 @@
-const origin = "https://ujclifehtfrxtrijlaia.supabase.co";
+const origin = "https://yypzjpoclkaoxpnawuoj.supabase.co";
 const uuidPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const transactionPattern = /^[1-9]\d{0,19}$/;
 const errors: Record<string, [number, string]> = {
@@ -19,9 +19,25 @@ const errors: Record<string, [number, string]> = {
 };
 
 export class WalletFailure extends Error {
-  constructor(reason: string) { super(reason); }
+  readonly receiptStage?: ReceiptStage;
+  readonly appleStatus?: number;
+  constructor(reason: string, receiptStage?: ReceiptStage, appleStatus?: number) {
+    super(reason);
+    this.receiptStage = receiptStage;
+    this.appleStatus = appleStatus;
+  }
 }
 export function fail(reason = "invalid_request"): never { throw new WalletFailure(reason); }
+
+type ReceiptStage = "apple_transport" | "apple_status" | "apple_environment" | "app_identity" |
+  "transaction_missing" | "transaction_duplicate" | "transaction_fields" | "transaction_product" |
+  "transaction_origin" | "transaction_cancelled" | "transaction_type" | "transaction_quantity" |
+  "account_token" | "reservation" | "server_api_credentials" | "server_api_request" |
+  "server_api_signature" | "server_api_transaction";
+
+export function rejectReceipt(reason: string, stage: ReceiptStage, appleStatus?: number): never {
+  throw new WalletFailure(reason, stage, appleStatus);
+}
 
 export type Fields = Record<string, unknown>;
 export type Identity = { actor: string; session_key: string };
@@ -105,8 +121,9 @@ async function identity(request: Request): Promise<Identity> {
     const user = await remoteJSON(result, 65536);
     // Auth has verified this exact token. Its session must still exist at write time.
     const claims = obj(JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))));
+    const method = obj(user.app_metadata).sign_in_method;
     if (claims.sub !== user.id || claims.role !== "authenticated" || user.is_anonymous !== false ||
-        obj(user.app_metadata).sign_in_method !== "device") fail("auth_required");
+        (method !== "device" && method !== "password")) fail("auth_required");
     return { actor: uuid(user.id), session_key: uuid(claims.session_id) };
   } catch { fail("auth_required"); }
 }
@@ -144,6 +161,12 @@ export function walletEndpoint(handle: (member: Identity, request: Fields) => Pr
     } catch (error) {
       const reason = error instanceof WalletFailure && Object.hasOwn(errors, error.message) ? error.message : "service_unavailable";
       const [status, message] = errors[reason];
+      if (error instanceof WalletFailure && error.receiptStage) {
+        // Receipt diagnostics contain fixed stage names and Apple's numeric status only.
+        console.warn(JSON.stringify({ event: "wallet_receipt_rejected", reason,
+          stage: error.receiptStage, appleStatus: error.appleStatus }));
+        return Response.json({ code: status, reason, message, receiptStage: error.receiptStage }, { status, headers });
+      }
       return Response.json({ code: status, reason, message }, { status, headers });
     }
   };

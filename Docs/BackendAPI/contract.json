@@ -332,9 +332,18 @@
     ],
     "allowMissingServerClientId": false
   },
+  "communityCheckout": {
+    "transport": "directFromApp",
+    "endpoint": "confirmPurchase",
+    "orderReferenceRequired": true,
+    "receipt": "StoreKit1AppReceipt",
+    "confirmation": "http2xxWithNumericZeroCode",
+    "balanceAuthority": "supplier",
+    "sandboxCredit": "supplierTestAccount"
+  },
   "supabase": {
-    "projectURL": "https://ujclifehtfrxtrijlaia.supabase.co",
-    "projectRef": "ujclifehtfrxtrijlaia",
+    "projectURL": "https://yypzjpoclkaoxpnawuoj.supabase.co",
+    "projectRef": "yypzjpoclkaoxpnawuoj",
     "bootstrapFunction": "community-entry",
     "purchaseFunction": "diamond-settlement",
     "bootstrapFields": {

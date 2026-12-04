@@ -2,6 +2,14 @@ import Foundation
 import StoreKit
 import UIKit
 
+private struct SupplierOrderAlreadyDelivered: Error {}
+
+final class WalletPurchasingOrder {
+    // A conflicting observation stays unresolved for the lifetime of this particular transaction.
+    let id: UUID?
+    init(_ id: UUID?) { self.id = id }
+}
+
 extension SKProduct {
     var walletPrice: String? {
         let formatter = NumberFormatter()
@@ -58,7 +66,7 @@ final class WalletStoreRequest: NSObject, SKProductsRequestDelegate {
 
 extension Wallet {
     private func showTestCheckoutNotice(in cover: UIView, below spinner: UIActivityIndicatorView) {
-        let label = Theme.label("Test purchase. Community diamonds are unavailable in the test store.", size: 15)
+        let label = Theme.label("This local test purchase will not add community diamonds.", size: 15)
         label.textAlignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         cover.backgroundColor = UIColor.black.withAlphaComponent(0.75)
@@ -104,7 +112,19 @@ extension Wallet {
         guard pendingCheckouts.insert(key).inserted else { throw WalletError.busy }
         defer { pendingCheckouts.remove(key) }
         guard ExternalOrderConsent.isAccepted(for: member) else { throw WalletError.orderConsentRequired }
-        return try await submit(productID, knownProduct: nil, reference: reference, source: .order, member: member, in: scene)
+        do {
+            if let reference {
+                try checkPreviousOrder(reference, productID: productID, member: member, in: journal.read().intents.values)
+            }
+            return try await submit(productID, knownProduct: nil, reference: reference, source: .order, member: member, in: scene)
+        } catch is SupplierOrderAlreadyDelivered {
+            recoverQueuedTransactions()
+            return nil
+        } catch WalletError.testCheckoutRecorded {
+            return WalletError.testCheckoutRecorded.localizedDescription
+        } catch let notice as SandboxCheckoutNotice {
+            return notice.message
+        }
     }
 
     private func checkoutEnvironment() async -> WalletStoreEnvironment {
@@ -112,28 +132,51 @@ extension Wallet {
         await identifyStoreKitSession()
         if localStoreKitSession { return .xcode }
         #endif
-        // The first sandbox purchase may precede the first receipt. Reserve all Apple orders;
-        // the verified transaction determines Production or Sandbox after StoreKit returns.
+        // StoreKit can start an Apple purchase before the app has its first receipt.
         return .apple
     }
 
     private typealias Checkout = (intent: WalletIntent, product: SKProduct)
 
-    private func prepare(_ productID: String, knownProduct: SKProduct?, reference: String?, source: WalletSource, member: UUID) async throws -> Checkout {
-        guard account == member else { throw WalletError.accountChanged }
-        func checkPreviousTestOrder(_ intents: [UUID: WalletIntent].Values) throws {
-            guard source == .order, let reference else { return }
-            for intent in intents where intent.source == .order && intent.member == member && intent.reference == reference {
-                if intent.externalTestOrderNeedsReview { throw WalletError.externalTestOrderReview }
-                if intent.isRecordedTestCheckout { throw WalletError.testCheckoutRecorded }
+    private func checkUnfinishedPayments(for productID: String) throws {
+        for transaction in SKPaymentQueue.default().transactions where transaction.payment.productIdentifier == productID {
+            switch transaction.transactionState {
+            case .purchased:
+                handle(transaction)
+                throw WalletError.previousPurchasePending
+            case .deferred: throw WalletError.pendingApproval
+            case .purchasing: throw WalletError.outcomeUnknown
+            default: continue
             }
         }
-        if source == .order, reference != nil {
-            try checkPreviousTestOrder(journal.read().intents.values)
+    }
+
+    private func checkPreviousOrder(_ reference: String, productID: String, member: UUID, in intents: [UUID: WalletIntent].Values) throws {
+        let previous = intents.filter { $0.source == .order && $0.reference == reference }
+        guard previous.allSatisfy({ $0.member == member && $0.product == productID && $0.matchesCurrentContract }) else {
+            throw WalletError.reconciliation
         }
+        if previous.contains(where: \.isDeliveredCommunityOrder) { throw SupplierOrderAlreadyDelivered() }
+        for intent in previous {
+            if intent.lastIssue == "sandbox_order_unconfirmed" {
+                if let notice = intent.sandboxNotice { throw notice }
+                throw WalletError.unconfirmedTestOrder
+            }
+            if intent.externalTestOrderNeedsReview { throw WalletError.externalTestOrderReview }
+            if intent.isRecordedTestCheckout { throw WalletError.testCheckoutRecorded }
+        }
+    }
+
+    private func prepare(_ productID: String, knownProduct: SKProduct?, reference: String?, source: WalletSource, member: UUID) async throws -> Checkout {
+        guard account == member else { throw WalletError.accountChanged }
+        if source == .order, let reference {
+            try checkPreviousOrder(reference, productID: productID, member: member, in: journal.read().intents.values)
+        }
+        try checkUnfinishedPayments(for: productID)
         let environment = await checkoutEnvironment()
         try Task.checkCancellation()
         guard account == member else { throw WalletError.accountChanged }
+        if source == .order, reference == nil, environment != .xcode { throw WalletError.invalidOrderReference }
         guard SKPaymentQueue.canMakePayments() else { throw WalletError.paymentsRestricted }
         let product: SKProduct
         if let knownProduct { product = knownProduct }
@@ -150,10 +193,15 @@ extension Wallet {
             return intent.member == member && intent.source == source && environment.accepts(previous: storedEnvironment)
         }
         // A recovery callback may have changed the order while StoreKit was fetching the product.
-        try checkPreviousTestOrder(existing)
-        if let reference, matching.contains(where: {
-            $0.reference == reference && ![.failed, .prepared].contains($0.stage)
+        if source == .order, let reference { try checkPreviousOrder(reference, productID: productID, member: member, in: existing) }
+        if let reference, let prior = matching.first(where: {
+            $0.reference == reference && ($0.transaction != nil || ![.failed, .prepared].contains($0.stage))
         }) {
+            if prior.supportsSupplierDirect {
+                retryOrders(for: member)
+                recoverQueuedTransactions()
+                throw WalletError.previousPurchasePending
+            }
             recover(for: member)
             throw WalletError.reconciliation
         }
@@ -163,7 +211,7 @@ extension Wallet {
             return transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:))
         })
         if samePack.contains(where: { $0.stage == .deferred || ($0.stage == .submitted &&
-            (queued.contains($0.id) || Date().timeIntervalSince($0.created) < 90)) }) {
+            (queued.contains($0.id) || ($0.sandboxNotice == nil && Date().timeIntervalSince($0.created) < 90))) }) {
             throw WalletError.outcomeUnknown
         }
         let prepared = samePack.first {
@@ -173,20 +221,36 @@ extension Wallet {
         guard let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !edition.isEmpty else {
             throw WalletError.invalidCatalog
         }
-        var intent = try prepared ?? WalletIntent(id: UUID(), member: member, source: source, reference: reference, product: productID,
-                                   installation: DeviceCredential.installationID(), edition: edition, legacy: false, localTest: environment == .xcode)
+        let newSupplierOrder = prepared == nil && source == .order && reference != nil && environment == .apple
+        var intent = try prepared ?? WalletIntent(id: newSupplierOrder ? WalletIntent.newSupplierDirectID() : UUID(),
+                                   member: member, source: source, reference: reference, product: productID,
+                                   installation: DeviceCredential.installationID(for: member), edition: edition, legacy: false, localTest: environment == .xcode)
         intent.checkoutEnvironment = environment.rawValue
         intent.receiptCheckout = true
         intent.testCheckoutOnly = source == .order && environment == .xcode ? true : nil
+        if newSupplierOrder {
+            intent.supplierDirect = true
+            intent.contract = WalletIntent.supplierDirectContract
+        }
+        guard intent.matchesCurrentContract else { throw WalletError.reconciliation }
+        if intent.supportsSupplierDirect {
+            guard let originalOrder = intent.reference,
+                  CommunityOrderConfirmation.isValidOrder(cityEdition: intent.edition, installationID: intent.installation,
+                                                         districtOrder: originalOrder) else { throw WalletError.invalidOrderReference }
+        }
         try journal.update { $0.intents[intent.id] = intent }
-        if environment == .apple {
+        if environment == .apple && !intent.supportsSupplierDirect {
             if source == .local, try !overlay(member).read().migrated {
                 try await serialize(member) { try await self.migrate(member) }
             }
             try Task.checkCancellation()
             var body = context(intent)
             body["action"] = "prepare"
-            _ = try await edge("district-wallet", body, member)
+            if intent.supportsSandboxFulfillment { body["sandboxFulfillment"] = true }
+            let reservation = try await edge("district-wallet", body, member)
+            if intent.supportsSandboxFulfillment, !WalletJSON.isTrue(reservation["sandboxFulfillment"]) {
+                throw WalletError.reconciliation
+            }
         }
         return (intent, product)
     }
@@ -196,11 +260,11 @@ extension Wallet {
         let stream = AsyncThrowingStream<Checkout, Error> { continuation in
             let preparation = Task { @MainActor in
                 do {
-                    try await self.finishDeliveredTransactionsBeforeCheckout()
+                    try await self.finishDeliveredTransactionsBeforeCheckout(for: productID)
                     try Task.checkCancellation()
                     let checkout = try await self.prepare(productID, knownProduct: knownProduct, reference: reference, source: source, member: member)
                     // StoreKit may have delivered another old transaction during product lookup or reservation.
-                    try await self.finishDeliveredTransactionsBeforeCheckout()
+                    try await self.finishDeliveredTransactionsBeforeCheckout(for: productID)
                     try Task.checkCancellation()
                     continuation.yield(checkout)
                     continuation.finish()
@@ -224,7 +288,7 @@ extension Wallet {
         guard let window = scene.windows.first(where: \.isKeyWindow) else { throw WalletError.accountChanged }
         let purchaseCover = UIView(frame: window.bounds)
         purchaseCover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        purchaseCover.backgroundColor = UIColor.black.withAlphaComponent(0.16)
+        purchaseCover.backgroundColor = source == .order ? .clear : UIColor.black.withAlphaComponent(0.16)
         purchaseCover.accessibilityViewIsModal = true
         let spinner = UIActivityIndicatorView(style: .large)
         spinner.accessibilityLabel = "Processing purchase"
@@ -241,11 +305,20 @@ extension Wallet {
         let id = intent.id
         try Task.checkCancellation()
         guard account == member, scene.activationState == .foregroundActive else { throw WalletError.accountChanged }
+        // StoreKit may have restored an older payment while this order was being reserved.
+        try checkUnfinishedPayments(for: productID)
         if intent.testCheckoutOnly == true { showTestCheckoutNotice(in: purchaseCover, below: spinner) }
         let payment = SKMutablePayment(product: product)
         payment.applicationUsername = id.uuidString.lowercased()
         payment.quantity = 1
-        try journal.update { $0.intents[id]?.stage = .submitted }
+        if intent.supportsSupplierDirect { try CommunityOrderRecoveryKey.save(intent) }
+        try journal.update { state in
+            guard var current = state.intents[id], current.matchesCurrentContract, current.member == member,
+                  current.source == source, current.product == productID, current.reference == reference,
+                  current.transaction == nil, [.prepared, .failed].contains(current.stage) else { throw WalletError.reconciliation }
+            current.stage = .submitted
+            state.intents[id] = current
+        }
         submittedPayments[id] = payment
         return try await withCheckedThrowingContinuation { continuation in
             waiting = (id, continuation)
@@ -277,29 +350,75 @@ extension Wallet {
 
 extension Wallet: SKPaymentTransactionObserver {
     nonisolated func paymentQueue(_ queue: SKPaymentQueue, updatedTransactions transactions: [SKPaymentTransaction]) {
-        Task { @MainActor in for transaction in transactions { self.handle(transaction) } }
+        // StoreKit can mutate a transaction and replace its payment before the main queue handles it.
+        let purchasing = transactions.compactMap { transaction -> (SKPaymentTransaction, SKPayment, UUID?)? in
+            guard transaction.transactionState == .purchasing else { return nil }
+            let payment = transaction.payment
+            return (transaction, payment, payment.applicationUsername.flatMap(UUID.init(uuidString:)))
+        }
+        DispatchQueue.main.async {
+            for (transaction, payment, token) in purchasing {
+                _ = try? self.observedOwner(transaction, payment: payment, token: token, purchasing: true)
+            }
+            for transaction in transactions { self.handle(transaction) }
+        }
     }
 
     nonisolated func paymentQueue(_ queue: SKPaymentQueue, removedTransactions transactions: [SKPaymentTransaction]) {
         Task { @MainActor in
             for transaction in transactions {
                 let object = ObjectIdentifier(transaction)
+                self.purchasingOrders.removeObject(forKey: transaction)
                 self.finishRequested.remove(object)
+                if let tid = transaction.transactionIdentifier { self.verificationErrors.removeValue(forKey: tid) }
                 let intentID = self.finishingIntents.removeValue(forKey: object) ?? transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:))
                 guard let id = intentID, let tid = transaction.transactionIdentifier else { continue }
-                try? self.journal.update { state in
-                    guard let intent = state.intents[id], intent.stage == .finishing, intent.transaction == tid,
-                          intent.product == transaction.payment.productIdentifier else { return }
-                    state.intents[id]?.stage = .completed
+                do {
+                    var removeRecoveryKey = false
+                    try self.journal.update { state in
+                        guard let intent = state.intents[id], [.finishing, .completed].contains(intent.stage),
+                              intent.transaction == tid, intent.product == transaction.payment.productIdentifier,
+                              intent.quantity == transaction.payment.quantity else { return }
+                        guard !intent.supportsSupplierDirect || intent.isDeliveredSupplierOrder else { return }
+                        removeRecoveryKey = intent.isDeliveredSupplierOrder ||
+                            (intent.supplierDirect == true && intent.matchesCurrentContract && intent.isRecordedTestCheckout)
+                        state.intents[id]?.stage = .completed
+                    }
+                    if removeRecoveryKey { CommunityOrderRecoveryKey.remove(id) }
+                } catch {
+                    // Retain the recovery key if the device could not commit the terminal state.
                 }
             }
         }
     }
 
+    private func observedOwner(_ transaction: SKPaymentTransaction, payment: SKPayment, token: UUID?, purchasing: Bool) throws -> UUID? {
+        let submitted = submittedPayments.first(where: { $0.value === payment })?.key
+        let remembered = purchasingOrders.object(forKey: transaction)
+        if let remembered, remembered.id == nil { throw WalletError.reconciliation }
+        let hints = Set([remembered?.id, submitted, token].compactMap { $0 })
+        guard hints.contains(where: WalletIntent.isSupplierDirectID) else { return submitted }
+        guard hints.count == 1, let id = hints.first else {
+            purchasingOrders.setObject(WalletPurchasingOrder(nil), forKey: transaction)
+            throw WalletError.reconciliation
+        }
+        if purchasing, remembered == nil { purchasingOrders.setObject(WalletPurchasingOrder(id), forKey: transaction) }
+        return remembered?.id ?? submitted
+    }
+
     func handle(_ transaction: SKPaymentTransaction) {
         let payment = transaction.payment
         let token = payment.applicationUsername.flatMap(UUID.init(uuidString:))
-        let objectOwner = submittedPayments.first(where: { $0.value === payment })?.key
+        let objectOwner: UUID?
+        do { objectOwner = try observedOwner(transaction, payment: payment, token: token, purchasing: transaction.transactionState == .purchasing) }
+        catch {
+            if let tid = transaction.transactionIdentifier { verificationErrors[tid] = error }
+            if let id = waiting?.id, submittedPayments[id] === payment || token == id { endInteraction(id, result: .failure(error)) }
+            if transaction.transactionState == .failed, finishRequested.insert(ObjectIdentifier(transaction)).inserted {
+                SKPaymentQueue.default().finishTransaction(transaction)
+            }
+            return
+        }
         switch transaction.transactionState {
         case .purchased:
             let key = ObjectIdentifier(transaction)
@@ -321,7 +440,8 @@ extension Wallet: SKPaymentTransactionObserver {
             do {
                 let state = try journal.read()
                 if let id = objectOwner ?? token, let intent = state.intents[id],
-                   intent.transaction == nil, intent.product == payment.productIdentifier {
+                   intent.transaction == nil, intent.product == payment.productIdentifier,
+                   intent.quantity == payment.quantity, objectOwner == nil || token == nil || objectOwner == token {
                     let deferred = transaction.transactionState == .deferred
                     try journal.update { $0.intents[id]?.stage = deferred ? .deferred : .failed }
                     let outcome: Result<String?, Error>
@@ -335,7 +455,10 @@ extension Wallet: SKPaymentTransactionObserver {
                         }
                     }
                     endInteraction(id, result: outcome)
-                    if !deferred { submittedPayments.removeValue(forKey: id) }
+                    if !deferred {
+                        submittedPayments.removeValue(forKey: id)
+                        if intent.supportsSupplierDirect { CommunityOrderRecoveryKey.remove(id) }
+                    }
                     notify(intent.member)
                 }
                 if transaction.transactionState == .failed {

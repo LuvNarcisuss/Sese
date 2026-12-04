@@ -7,7 +7,7 @@ final class WalletPurchaseTests: XCTestCase {
     func testLocalStoreKitPurchasesPersist() async throws {
         let session = try await localSession()
         defer { session.resetToDefaultState() }
-        let app = openLocalWallet()
+        let app = try openLocalWallet()
 
         let balance = app.staticTexts["wallet.balance"]
         var expectedBalance = try XCTUnwrap(Int(balance.label.replacingOccurrences(of: ",", with: "")))
@@ -29,7 +29,7 @@ final class WalletPurchaseTests: XCTestCase {
         XCTAssertEqual(session.allTransactions().filter { $0.state == .purchased }.count, originalTransactionCount + tiers.count)
 
         app.terminate()
-        openWallet(in: app)
+        try openWallet(in: app)
         await expect(balance, matches: "label == %@", value: formatted(expectedBalance))
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Wallet balance after relaunch"
@@ -38,10 +38,36 @@ final class WalletPurchaseTests: XCTestCase {
     }
 
     @MainActor
+    func testUnfinishedPurchasePreventsAnotherChargeForTheSamePack() async throws {
+        let session = try await localSession()
+        defer { session.resetToDefaultState() }
+        let productID = "neiku_98"
+        let existing = Set(session.allTransactions().map(\.identifier))
+        // An outside purchase has no matching app intent and must remain pending for recovery.
+        try session.buyProduct(productIdentifier: productID)
+        let unfinished = try XCTUnwrap(session.allTransactions().first {
+            !existing.contains($0.identifier) && $0.productIdentifier == productID && $0.state == .purchased
+        })
+        defer { try? session.deleteTransaction(identifier: unfinished.identifier) }
+
+        let app = try openLocalWallet()
+        let pack = app.buttons["wallet.package.5150"]
+        await expect(pack, matches: "enabled == true")
+        for _ in 0..<4 where !pack.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(pack.isHittable)
+        let balance = app.staticTexts["wallet.balance"].label
+        pack.tap()
+        XCTAssertTrue(app.staticTexts["Your previous purchase of this pack is still being processed."].waitForExistence(timeout: 5))
+        await expect(pack, matches: "enabled == true")
+        XCTAssertEqual(Set(session.allTransactions().map(\.identifier)), existing.union([unfinished.identifier]))
+        XCTAssertEqual(app.staticTexts["wallet.balance"].label, balance)
+    }
+
+    @MainActor
     func testLocalAskToBuyDecline() async throws {
         let session = try await localSession()
         defer { session.resetToDefaultState() }
-        let app = openLocalWallet()
+        let app = try openLocalWallet()
         let balance = app.staticTexts["wallet.balance"]
         let expectedBalance = balance.label
         let originalTransactionCount = session.allTransactions().filter { $0.state == .purchased }.count
@@ -86,25 +112,18 @@ final class WalletPurchaseTests: XCTestCase {
     }
 
     @MainActor
-    private func openLocalWallet() -> XCUIApplication {
+    private func openLocalWallet() throws -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["SESE_LOCAL_STOREKIT"] = "1"
         app.launchArguments = ["-ModerationAcceptance", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        openWallet(in: app)
+        try openWallet(in: app)
         return app
     }
 
     @MainActor
-    private func openWallet(in app: XCUIApplication) {
+    private func openWallet(in app: XCUIApplication) throws {
         app.launch()
-        let entry = app.buttons["entry.moderationAcceptance"]
-        guard entry.waitForExistence(timeout: 12) else {
-            XCTFail("Build with SESE_SAFETY_ACCEPTANCE to use the isolated native sign-in.")
-            return
-        }
-        let consent = app.buttons["entry.consent"]
-        if consent.value as? String == "Unchecked" { consent.tap() }
-        entry.tap()
+        try app.enterIsolatedAccount()
         let profile = app.tabBars.buttons["Me"]
         XCTAssertTrue(profile.waitForExistence(timeout: 30))
         profile.tap()

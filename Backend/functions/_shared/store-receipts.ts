@@ -1,4 +1,4 @@
-import { fail, obj, remoteJSON, uuid } from "./district-api.ts";
+import { fail, obj, rejectReceipt, remoteJSON, uuid } from "./district-api.ts";
 import type { Fields } from "./district-api.ts";
 
 export type StoreEnvironment = "Production" | "Sandbox";
@@ -7,7 +7,7 @@ export type AppReceipt = {
   purchases: Map<string, Fields | null>; latest: Map<string, Fields | null>;
 };
 export type ReceiptPurchase = {
-  transaction: string; product: string; quantity: number; purchaseDate: number; accountToken: string;
+  transaction: string; product: string; quantity: number; purchaseDate: number; accountToken?: string;
 };
 
 const receiptURLs = {
@@ -41,7 +41,7 @@ async function appleReply(receipt: string, environment: StoreEnvironment) {
     });
     if (!response.ok) throw new Error();
     return await remoteJSON(response, 12 * 1024 * 1024);
-  } catch { fail("service_unavailable"); }
+  } catch { rejectReceipt("service_unavailable", "apple_transport"); }
 }
 
 export async function verifyAppReceipt(receipt: string, bundleID: string): Promise<AppReceipt> {
@@ -51,15 +51,17 @@ export async function verifyAppReceipt(receipt: string, bundleID: string): Promi
     environment = "Sandbox";
     reply = await appleReply(receipt, environment);
   }
-  if (reply.status === 21005 || reply.status === 21009 || reply.is_retryable === true ||
-      (typeof reply.status === "number" && reply.status >= 21100 && reply.status <= 21199)) fail("service_unavailable");
-  if (reply.status !== 0 || reply.environment !== environment) fail("transaction_review");
+  const status = typeof reply.status === "number" && Number.isSafeInteger(reply.status) ? reply.status : undefined;
+  if (status === 21005 || status === 21009 || reply.is_retryable === true ||
+      (status !== undefined && status >= 21100 && status <= 21199)) rejectReceipt("service_unavailable", "apple_status", status);
+  if (status !== 0) rejectReceipt("transaction_review", "apple_status", status);
+  if (reply.environment !== environment) rejectReceipt("transaction_review", "apple_environment");
   const app = obj(reply.receipt);
-  if (app.bundle_id !== bundleID) fail("ownership_conflict");
+  if (app.bundle_id !== bundleID) rejectReceipt("ownership_conflict", "app_identity");
   const appleID = app.app_item_id ?? app.adam_id;
   if (environment === "Production") {
     const pin = Deno.env.get(bundleID === "im.seex.sao2" ? "SESE_SAO2_APP_APPLE_ID" : "SESE_APP_APPLE_ID");
-    if (pin !== undefined && String(appleID) !== pin) fail("ownership_conflict");
+    if (pin !== undefined && String(appleID) !== pin) rejectReceipt("ownership_conflict", "app_identity");
   }
   return {
     bundleID, environment, appleID: typeof appleID === "number" && Number.isSafeInteger(appleID) && appleID > 0 ? appleID : undefined,
@@ -68,9 +70,9 @@ export async function verifyAppReceipt(receipt: string, bundleID: string): Promi
 }
 
 function value(value: unknown): number {
-  if (typeof value !== "string" || !/^[1-9]\d{0,15}$/.test(value)) fail("transaction_review");
+  if (typeof value !== "string" || !/^[1-9]\d{0,15}$/.test(value)) rejectReceipt("transaction_review", "transaction_fields");
   const number = Number(value);
-  if (!Number.isSafeInteger(number)) fail("transaction_review");
+  if (!Number.isSafeInteger(number)) rejectReceipt("transaction_review", "transaction_fields");
   return number;
 }
 
@@ -86,29 +88,49 @@ function transactionRows(rows: unknown): Map<string, Fields | null> {
   return result;
 }
 
-type Lookup = (app: AppReceipt, transaction: string) => Promise<ReceiptPurchase>;
-export async function receiptPurchase(app: AppReceipt, transaction: string, product: string, lookup: Lookup): Promise<ReceiptPurchase> {
+export function receiptAccountToken(raw: unknown): string {
+  try { return uuid(raw); } catch { return rejectReceipt("transaction_review", "account_token"); }
+}
+
+type Lookup = (app: AppReceipt, transaction: string, allowMissingToken: boolean) => Promise<ReceiptPurchase | undefined>;
+export async function receiptPurchase(app: AppReceipt, transaction: string, product: string, lookup: Lookup,
+  sandboxQueueRecovery = false): Promise<ReceiptPurchase> {
   const record = app.purchases.get(transaction), latest = app.latest.get(transaction);
-  if (record === null || latest === null) fail("transaction_review");
+  if (record === null || latest === null) rejectReceipt("transaction_review", "transaction_duplicate");
   // A fresh Apple lookup alone is insufficient: this exact receipt is also forwarded for external fulfillment.
-  if (!record) fail("receipt_missing_transaction");
+  if (!record) rejectReceipt("receipt_missing_transaction", "transaction_missing");
   const quantity = value(record.quantity), purchaseDate = value(record.purchase_date_ms);
-  if (quantity > 10 || purchaseDate > Date.now() + 60000) fail("transaction_review");
+  if (quantity > 10 || purchaseDate > Date.now() + 60000) rejectReceipt("transaction_review", "transaction_fields");
   let accountToken: string | undefined;
   for (const row of latest ? [record, latest] : [record]) {
-    if (row.product_id !== product || value(row.quantity) !== quantity || value(row.purchase_date_ms) !== purchaseDate ||
-        row.original_transaction_id !== transaction || row.cancellation_date != null || row.cancellation_date_ms != null ||
-        row.cancellation_reason != null || row.expires_date_ms != null ||
-        (row.in_app_ownership_type != null && row.in_app_ownership_type !== "PURCHASED")) fail("transaction_review");
+    if (row.product_id !== product) rejectReceipt("transaction_review", "transaction_product");
+    if (value(row.quantity) !== quantity || value(row.purchase_date_ms) !== purchaseDate) rejectReceipt("transaction_review", "transaction_fields");
+    if (row.original_transaction_id !== transaction) rejectReceipt("transaction_review", "transaction_origin");
+    if (row.cancellation_date != null || row.cancellation_date_ms != null || row.cancellation_date_pst != null || row.cancellation_reason != null) {
+      rejectReceipt("transaction_review", "transaction_cancelled");
+    }
+    if (row.expires_date != null || row.expires_date_ms != null || row.expires_date_pst != null ||
+        (row.in_app_ownership_type != null && row.in_app_ownership_type !== "PURCHASED")) {
+      rejectReceipt("transaction_review", "transaction_type");
+    }
     if (row.app_account_token != null) {
-      const token = uuid(row.app_account_token);
-      if (accountToken && token !== accountToken) fail("ownership_conflict");
+      const token = receiptAccountToken(row.app_account_token);
+      if (accountToken && token !== accountToken) rejectReceipt("ownership_conflict", "account_token");
       accountToken = token;
     }
   }
-  if (accountToken && consumables.has(product)) return { transaction, product, quantity, purchaseDate, accountToken };
-  const evidence = await lookup(app, transaction);
+  const knownConsumable = consumables.has(product);
+  if (accountToken && knownConsumable) return { transaction, product, quantity, purchaseDate, accountToken };
+  const allowMissingToken = sandboxQueueRecovery && app.environment === "Sandbox" && knownConsumable && !accountToken;
+  const evidence = await lookup(app, transaction, allowMissingToken);
+  if (!evidence) {
+    if (allowMissingToken) return { transaction, product, quantity, purchaseDate };
+    rejectReceipt("transaction_review", "server_api_credentials");
+  }
   if (evidence.transaction !== transaction || evidence.product !== product || evidence.quantity !== quantity ||
-      evidence.purchaseDate !== purchaseDate || (accountToken && evidence.accountToken !== accountToken)) fail("transaction_review");
+      evidence.purchaseDate !== purchaseDate || (accountToken && evidence.accountToken !== accountToken)) {
+    rejectReceipt("transaction_review", "server_api_transaction");
+  }
+  if (!evidence.accountToken && !allowMissingToken) rejectReceipt("transaction_review", "account_token");
   return evidence;
 }

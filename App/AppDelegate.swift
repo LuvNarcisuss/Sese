@@ -24,10 +24,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
     private var attempt = UUID()
     private var entryReady = false
     private var catalogReady = false
-    private var loading: EntryLoadingView?
+    private var showRegistrationConfirmation = false
+    private var loading: EntryBrandView?
     private var entryTask: Task<Void, Error>?
     private let consentKey = ExternalOrderConsent.accountKey
+    private let revisionKey = "Sese.Entry.AcceptedRevision"
+    private let signedOutKey = "Sese.Entry.SignedOut"
     private var sessionDefaults: UserDefaults {
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if let scoped = AcceptanceStorage.defaults { return scoped }
+#endif
 #if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
         if ModerationAcceptanceFixture.shared != nil { return UserDefaults(suiteName: "Sese.Acceptance.Entry")! }
 #endif
@@ -56,14 +62,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
                 }
             }
 
-            if let stored = api.client.auth.currentSession?.user.id,
-               sessionDefaults.string(forKey: consentKey) == stored.uuidString {
-                restore()
-            } else {
-                showWelcome()
-            }
+            showWelcome(returning: api.client.auth.currentSession != nil && !sessionDefaults.bool(forKey: signedOutKey))
         } catch {
-            window.rootViewController = EntryPage(mode: .unavailable, api: nil) {}
+            window.rootViewController = EntryPage(mode: .unavailable, api: nil) { _, _, _ in }
         }
         window.makeKeyAndVisible()
     }
@@ -82,6 +83,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
 
     private func cancelEntry() {
         attempt = UUID()
+        showRegistrationConfirmation = false
         loading?.removeFromSuperview()
         loading = nil
         entryTask?.cancel()
@@ -90,28 +92,45 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         wallet.bind(nil)
     }
 
-    private func showWelcome(errorMessage: String? = nil) {
+    private func showWelcome(returning: Bool = false) {
         guard let api, let window else { return }
-        let welcome = EntryPage(mode: .welcome, api: api) { [weak self] in
-            guard let self else { throw CancellationError() }
-            try await self.beginEntry(cold: false)
-        }
-        if let errorMessage { welcome.showEntryError(errorMessage) }
-        // Prepare the destination underneath the community window before releasing it.
+        let welcome = EntryWelcomePage(returning: returning, enter: { [weak self] in
+            guard let self else { return }
+            if returning, let stored = api.client.auth.currentSession?.user.id {
+                if let revision = api.agreements?.revision,
+                   sessionDefaults.string(forKey: consentKey) == stored.uuidString,
+                   sessionDefaults.string(forKey: revisionKey) == revision {
+                    resumeAccount()
+                } else {
+                    openForm(.renewConsent)
+                }
+            } else {
+                openForm(.signIn)
+            }
+        }, openSignIn: { [weak self] in
+            self?.openForm(.signIn)
+        }, switchAccount: { [weak self] in
+            self?.leaveSession()
+            self?.openForm(.signIn, animated: false)
+        })
+        // Install the signed-out destination before releasing the community window.
         UIView.performWithoutAnimation {
             window.rootViewController = navigation(welcome)
             window.layoutIfNeeded()
             welcome.view.layoutIfNeeded()
             cancelEntry()
         }
+        api.endExternalSession()
+        guard !returning else { return }
         sessionDefaults.removeObject(forKey: consentKey)
+        sessionDefaults.removeObject(forKey: revisionKey)
         sessionDefaults.removeObject(forKey: completionKey)
+        sessionDefaults.set(true, forKey: signedOutKey)
 #if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
         if ModerationAcceptanceFixture.shared == nil { EntrySnapshot.clear() }
 #else
         EntrySnapshot.clear()
 #endif
-        api.endExternalSession()
     }
 
     private func leaveSession() {
@@ -119,11 +138,69 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         api?.beginSignOut()
     }
 
+    private func openForm(_ mode: EntryPage.Mode, animated: Bool = true) {
+        guard let api, let nav = window?.rootViewController as? UINavigationController,
+              nav.topViewController is EntryWelcomePage else { return }
+        let page = EntryPage(mode: mode, api: api) { [weak self] email, password, action in
+            guard let self else { throw CancellationError() }
+            try await beginEntry(newCredentials: action == .register) {
+                switch action {
+                case .signIn: return try await api.signIn(email: email, password: password)
+                case .register: return try await api.register(email: email, password: password)
+                case .renewConsent: return try await api.restoreSignIn(restoring: true)
+                }
+            }
+            if action == .register {
+                showRegistrationConfirmation = true
+                finishLoadingIfReady()
+            }
+        }
+        nav.pushViewController(page, animated: animated)
+    }
+
+    private func resumeAccount() {
+        guard let api, entryTask == nil else { return }
+        Task {
+            do {
+                try await beginEntry { try await api.restoreSignIn(restoring: true) }
+            } catch is CancellationError {
+                return
+            } catch {
+                presentEntryNotice("Could not continue", message: (error as? CommunityError)?.errorDescription
+                    ?? "Try again or switch accounts to sign in.")
+            }
+        }
+    }
+
+    private func presentEntryNotice(_ title: String, message: String? = nil) {
+        let visibleWindow = window?.windowScene?.windows.first(where: { $0.isKeyWindow }) ?? window
+        guard var presenter = visibleWindow?.rootViewController else { return }
+        while let next = presenter.presentedViewController { presenter = next }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presenter.present(alert, animated: true)
+    }
+
     private func showLoading() {
         guard let window, loading == nil else { return }
         entryReady = false
         catalogReady = false
-        let cover = EntryLoadingView(frame: window.bounds)
+        let cover = EntryBrandView(frame: window.bounds)
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cover.isUserInteractionEnabled = true
+        cover.isAccessibilityElement = true
+        cover.accessibilityViewIsModal = true
+        cover.accessibilityIdentifier = "entry.loading"
+        cover.accessibilityLabel = "Loading community"
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = Theme.mint
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            spinner.bottomAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.bottomAnchor, constant: -28)
+        ])
+        spinner.startAnimating()
         window.addSubview(cover)
         loading = cover
     }
@@ -132,32 +209,20 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         guard entryReady && catalogReady else { return }
         loading?.removeFromSuperview()
         loading = nil
-    }
-
-    private func restore(renew: Bool = false) {
-        let gate = EntryRestorePage()
-        gate.retry = { [weak self] in self?.restore(renew: true) }
-        gate.back = { [weak self] in self?.showWelcome() }
-        window?.rootViewController = gate
-        showLoading()
-        Task { [weak self] in
-            guard let self, window?.rootViewController === gate else { return }
-            do { try await beginEntry(cold: true, renew: renew) }
-            catch is CancellationError { return }
-            catch {
-                guard window?.rootViewController === gate else { return }
-                gate.showError()
-            }
+        if showRegistrationConfirmation {
+            showRegistrationConfirmation = false
+            presentEntryNotice("Registration successful")
         }
     }
 
-    private func beginEntry(cold: Bool, renew: Bool = false) async throws {
+    private func beginEntry(newCredentials: Bool = false,
+                            authenticate: @escaping @MainActor () async throws -> ConfiguredBootstrapContinuation) async throws {
         guard let api, let portal, entryTask == nil else { throw CommunityError.unavailable }
         showLoading()
         let ticket = UUID()
         attempt = ticket
         let job = Task {
-            let route = try await api.signIn(restoring: cold && !renew)
+            let route = try await authenticate()
             try Task.checkCancellation()
             guard attempt == ticket, let member = api.memberID else { throw CancellationError() }
             let binding: String
@@ -168,8 +233,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
                 binding = member.uuidString
             }
             sessionDefaults.set(member.uuidString, forKey: consentKey)
+            sessionDefaults.set(api.agreements?.revision, forKey: revisionKey)
+            sessionDefaults.set(false, forKey: signedOutKey)
             wallet.bind(member)
-            try await portal.enter(route)
+            do {
+                try await portal.enter(route)
+            } catch {
+                try Task.checkCancellation()
+                if newCredentials { throw CommunityError.registeredAccountNeedsSignIn }
+                throw error
+            }
             try Task.checkCancellation()
             guard attempt == ticket, api.memberID == member else { throw CancellationError() }
             entryReady = true
@@ -182,8 +255,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
             try await job.value
         } catch {
             guard attempt == ticket else { throw CancellationError() }
-            if !cold, window?.rootViewController is UITabBarController {
-                showWelcome(errorMessage: (error as? CommunityError)?.errorDescription ?? "Sign-in could not finish. Please try again.")
+            if window?.rootViewController is UITabBarController {
+                showWelcome(returning: api.client.auth.currentSession != nil)
+                let title = newCredentials ? "Account ready" : "Sign-in could not finish"
+                presentEntryNotice(title, message: "Tap the Sese logo to try again.")
+                // The original form may have been removed while opening the community.
+                throw CancellationError()
             } else {
                 portal.stop()
                 wallet.bind(nil)
@@ -263,73 +340,4 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate, UITabBarControlle
         controller.setNavigationBarHidden(true, animated: false)
         return controller
     }
-}
-
-private final class EntryRestorePage: UIViewController {
-    var retry: (() -> Void)?
-    var back: (() -> Void)?
-    private let spinner = UIActivityIndicatorView(style: .large)
-    private let status = Theme.label("Signing in…", size: 18)
-    private lazy var again = Theme.button("Try again", accent: true) { [weak self] in self?.retry?() }
-    private lazy var exitButton = Theme.button("Back to sign in") { [weak self] in self?.back?() }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = Theme.ink
-        spinner.color = Theme.mint
-        spinner.startAnimating()
-        again.isHidden = true
-        exitButton.isHidden = true
-        status.textAlignment = .center
-        let stack = Theme.stack([spinner, status, again, exitButton], spacing: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 28),
-            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -28),
-            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
-    }
-
-    func showError() {
-        loadViewIfNeeded()
-        spinner.stopAnimating()
-        status.text = "Sese could not finish signing in."
-        again.isHidden = false
-        exitButton.isHidden = false
-    }
-}
-
-private final class EntryLoadingView: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        accessibilityIdentifier = "entry.loading"
-        isAccessibilityElement = true
-        accessibilityLabel = "Loading community"
-        autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        backgroundColor = Theme.ink
-        let bars = UIStackView()
-        bars.axis = .vertical
-        bars.spacing = 18
-        bars.alignment = .leading
-        bars.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bars)
-        NSLayoutConstraint.activate([
-            bars.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            bars.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -24),
-            bars.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -56)
-        ])
-        for (width, height) in [(0.45, 22.0), (0.88, 14.0), (0.68, 14.0)] {
-            let bar = UIView()
-            bar.layer.cornerRadius = CGFloat(height / 2)
-            bar.backgroundColor = Theme.panel
-            bars.addArrangedSubview(bar)
-            bar.widthAnchor.constraint(equalTo: bars.widthAnchor, multiplier: CGFloat(width)).isActive = true
-            bar.heightAnchor.constraint(equalToConstant: CGFloat(height)).isActive = true
-        }
-        if !UIAccessibility.isReduceMotionEnabled {
-            UIView.animate(withDuration: 0.85, delay: 0, options: [.autoreverse, .repeat, .allowUserInteraction]) { bars.alpha = 0.45 }
-        }
-    }
-    required init?(coder: NSCoder) { nil }
 }

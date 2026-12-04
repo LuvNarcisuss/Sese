@@ -38,12 +38,14 @@ targets:
       - name: Prepare App Icon
         script: |
           /bin/sh "$SCRIPT_INPUT_FILE_0" "$SCRIPT_INPUT_FILE_1" "$SCRIPT_INPUT_FILE_2" "$SCRIPT_OUTPUT_FILE_0"
+          /bin/sh "$SCRIPT_INPUT_FILE_0" "$SCRIPT_INPUT_FILE_1" "$SCRIPT_INPUT_FILE_2" "$SCRIPT_OUTPUT_FILE_1"
         inputFiles:
           - $(SRCROOT)/Scripts/fetch_app_icon.sh
           - $(SRCROOT)/Configuration/AppIcon.base64
           - $(SRCROOT)/Docs/Artwork.json
         outputFiles:
           - $(SRCROOT)/App/Assets.xcassets/AppIcon.appiconset/Art.png
+          - $(SRCROOT)/App/Assets.xcassets/EntryLogo.imageset/Art.png
         basedOnDependencyAnalysis: false
     dependencies:
       - package: Supabase

@@ -4,7 +4,7 @@ Sese is an independent Zootopia fan community. The project uses UIKit, Swift 5 a
 
 Open `Sese.xcodeproj` and select the shared `Sese` scheme. `project.yml` is the source for XcodeGen metadata. Debug and Release use `im.seex.sao2` with development team `JPTS6M4T5B`. The UI test target uses `com.sese.citycommunit.uitests`.
 
-A fresh build fetches and verifies the launcher icon from Sese's Supabase project. The app loads its other artwork and licensed gallery photos over HTTPS. See [media delivery](Docs/Media.md) for the asset paths and credits.
+A fresh build reconstructs the launcher icon and welcome logo from the verified owner-supplied artwork. The app loads its other artwork and licensed gallery photos over HTTPS. See [media delivery](Docs/Media.md) for the asset paths and credits.
 
 | Tab | Features |
 | --- | --- |
@@ -17,6 +17,12 @@ A fresh build fetches and verifies the launcher icon from Sese's Supabase projec
 Shorts plays licensed portrait MP4s from Sese's Supabase Storage. AVPlayer loops the visible clip behind the toolbar and translucent tab bar. A cover appears while playback loads, and a progress line tracks the clip. Tap the video to pause and tap Play to resume. The video options show the source and license. Existing publisher entries retain their catalog IDs and source links for saved items and Cosplay details.
 
 Cosplay media uses [migration 014](Backend/migrations/014_cosplay_posts.sql) and [migration 015](Backend/migrations/015_public_cosplay_media.sql) in production. Anyone with a media link can open the file as soon as it is uploaded. The gallery lists approved posts from eligible members. Uploading and removing files require the owner's account. Existing editorial content and link submissions remain available.
+
+## Account entry
+
+Tap **Welcome to Sese** to open the email and password form. Sign up directly or accept the registration prompt when the email is available. The account form starts with unchecked agreement consent. A returning member can continue their session or switch accounts from the welcome screen. Registration creates a new account. Members who previously linked their device account can sign in with their email and password to access their existing profile and wallet.
+
+The [account deployment notes](Docs/Backend/Deployment.md#email-and-password-entry) cover the server functions and agreement revision required by this build.
 
 ## Simulator acceptance
 
@@ -35,8 +41,8 @@ The opt-in `WalletPurchaseTests` suite uses the designated simulator and an isol
 ## Configuration still needed
 
 - Verify distribution profiles for team `JPTS6M4T5B` and the development signing identity for physical iPhone runs.
-- The agreement release is active. The operator and contact email remain blank at the owner's direction. See the [deployment record](Docs/Backend/Deployment.md#published-agreements) for the public PDFs and revision.
-- First and repeat sign-in with the active agreement configuration passed on the specified simulator. See the [simulator acceptance record](Docs/SimulatorAcceptance.md). Account deletion still needs a live acceptance run.
+- The local configuration targets the company Sese project. Its bundled password agreements use a revision derived from that project's public URLs. Publication and activation are recorded in the [deployment notes](Docs/Backend/Deployment.md).
+- Verify first and repeat sign-in and account deletion on the company project. Earlier device sign-in checks are recorded in [simulator acceptance](Docs/SimulatorAcceptance.md).
 - Verify the nine consumable product IDs, prices, and availability in App Store Connect for each Bundle ID used with Apple's catalog. The $29.99 and $69.99 IDs were generated for Sese.
 - Validate source playback, the chat UI and StoreKit on the intended device. Hosted chat verification is recorded in the deployment notes.
 

@@ -21,10 +21,14 @@ enum Resources {
 
 enum CommunityError: LocalizedError {
     case configuration, agreements, credentialStorage, invalidResponse, unavailable, request(Int), invalidInput(String)
+    case registrationAvailable, registeredAccountNeedsSignIn, legacyCredentialUnavailable
     case entryConnectionClosed, entryPageMissing, entryPageLoadFailed
 
     var errorDescription: String? {
         switch self {
+        case .registrationAvailable: return "Sign up with this email?"
+        case .registeredAccountNeedsSignIn: return "Your account is ready. Sign in to finish opening Sese."
+        case .legacyCredentialUnavailable: return "Sese could not check for a previous account on this iPhone. Unlock it and try again."
         case .configuration: return "The community service is unavailable."
         case .agreements: return "The current agreements are unavailable. Please try again later."
         case .credentialStorage: return "This iPhone could not open its sign-in credential. Please try again."
@@ -219,6 +223,9 @@ final class CommunityAPI {
         agreements = AgreementSet(configuration: configuration)
 #if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
         if let fixture = ModerationAcceptanceFixture.shared {
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+            if AcceptanceStorage.scope != nil { throw CommunityError.configuration }
+#endif
             self.configuration = BackendConfiguration(url: fixture.host, publishableKey: "local-acceptance",
                 agreementRevision: configuration.agreementRevision, termsURL: configuration.termsURL, privacyURL: configuration.privacyURL)
             client = SupabaseClient(supabaseURL: fixture.host, supabaseKey: "local-acceptance")
@@ -226,6 +233,16 @@ final class CommunityAPI {
         }
 #endif
         self.configuration = configuration
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if AcceptanceStorage.scope != nil {
+            guard configuration.url.host == "yypzjpoclkaoxpnawuoj.supabase.co" else { throw CommunityError.configuration }
+            try DeviceCredential.installStagedAcceptanceCredential()
+            let storage = KeychainLocalStorage(service: AcceptanceStorage.service("supabase.gotrue.swift"))
+            client = SupabaseClient(supabaseURL: configuration.url, supabaseKey: configuration.publishableKey,
+                                    options: .init(auth: .init(storage: storage)))
+            return
+        }
+#endif
         client = SupabaseClient(supabaseURL: configuration.url, supabaseKey: configuration.publishableKey)
     }
 
@@ -233,48 +250,148 @@ final class CommunityAPI {
     private(set) var entrySnapshot: EntrySnapshot?
     private(set) var restoredEntry = false
 
-    func signIn(restoring: Bool) async throws -> ConfiguredBootstrapContinuation {
+    enum LegacyAccountAvailability { case available, missing, unreadable }
+
+    var legacyAccountAvailability: LegacyAccountAvailability {
+        do {
+            return try DeviceCredential.existing() == nil ? .missing : .available
+        } catch {
+            return .unreadable
+        }
+    }
+
+    static func newPasswordIssue(_ password: String) -> String? {
+        if password.utf8.count > 72 { return "Use a password of 72 UTF-8 bytes or fewer." }
+        if password.count < 6 { return "Use at least six characters" }
+        return nil
+    }
+
+    func signIn(email: String, password: String) async throws -> ConfiguredBootstrapContinuation {
+        try await enterWithPassword(.signIn, email: email, password: password)
+    }
+
+    func register(email: String, password: String) async throws -> ConfiguredBootstrapContinuation {
+        try await enterWithPassword(.register, email: email, password: password)
+    }
+
+    func linkLegacyAccount(email: String, password: String) async throws -> ConfiguredBootstrapContinuation {
+        try await enterWithPassword(.link, email: email, password: password)
+    }
+
+    private enum AccountAction: String {
+        case signIn = "sign_in"
+        case register, link
+    }
+
+    private func enterWithPassword(_ action: AccountAction, email: String, password: String) async throws -> ConfiguredBootstrapContinuation {
+        let address = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let agreements else { throw CommunityError.agreements }
+        guard !address.isEmpty, !password.isEmpty else { throw CommunityError.invalidInput("Enter your email and password.") }
+        if action != .signIn, let issue = Self.newPasswordIssue(password) {
+            throw CommunityError.invalidInput(issue)
+        }
+#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
+        if let fixture = ModerationAcceptanceFixture.shared {
+            if action == .signIn, address == "unregistered@example.invalid" { throw CommunityError.registrationAvailable }
+            memberID = fixture.viewer
+            return .standalone
+        }
+#endif
+        if action == .register, legacyAccountAvailability == .unreadable {
+            throw CommunityError.legacyCredentialUnavailable
+        }
+        var body = ["action": action.rawValue, "email": address, "password": password, "agreement_revision": agreements.revision]
+        if action == .link {
+            let previous: DeviceCredential?
+            do { previous = try DeviceCredential.existing() }
+            catch { throw CommunityError.legacyCredentialUnavailable }
+            guard let previous else {
+                throw CommunityError.invalidInput("The previous account is unavailable on this iPhone.")
+            }
+            body["device_credential"] = previous.password
+        }
+
+        try await prepareEntry()
+        let endpoint = configuration.url.appendingPathComponent("functions/v1/account-entry")
+        let (status, result) = try await EntryConnection.shared.post(endpoint, origin: configuration.url, body: body,
+            headers: ["apikey": configuration.publishableKey], maximumBytes: 64 * 1024)
+        let reason = result["code"] as? String
+        switch (status, reason) {
+        case (404, "registration_available") where action == .signIn: throw CommunityError.registrationAvailable
+        case (401, _): throw CommunityError.invalidInput("Check your email and password.")
+        case (409, "agreements"): throw CommunityError.agreements
+        case (409, "email_in_use"): throw CommunityError.invalidInput("This email is already registered. Sign in with your password.")
+        case (409, "previous_unavailable"): throw CommunityError.invalidInput("The previous account could not be linked. If you already linked it, sign in with your email.")
+        case (400, "password"): throw CommunityError.invalidInput("Choose a stronger password with at least six characters.")
+        case (400, _): throw CommunityError.invalidInput("Check your email and password.")
+        case (429, _): throw CommunityError.invalidInput("Too many attempts. Please try again later.")
+        default: break
+        }
+        try Task.checkCancellation()
+        let session: Session
+        if action == .signIn {
+            guard status == 200 else { throw CommunityError.request(status) }
+            guard let access = result["access_token"] as? String, let refresh = result["refresh_token"] as? String else {
+                throw CommunityError.invalidResponse
+            }
+            session = try await client.auth.setSession(accessToken: access, refreshToken: refresh)
+        } else {
+            guard status == 201 else { throw CommunityError.request(status) }
+            do {
+                session = try await client.auth.signIn(email: address, password: password)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw CommunityError.registeredAccountNeedsSignIn }
+        }
+        guard !session.user.isAnonymous, session.user.email?.lowercased() == address,
+              session.user.appMetadata["sign_in_method"]?.stringValue == "password" else { throw CommunityError.invalidResponse }
+        do {
+            return try await finishEntry(session, revision: agreements.revision, restoring: false)
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            if action != .signIn { throw CommunityError.registeredAccountNeedsSignIn }
+            throw error
+        }
+    }
+
+    func restoreSignIn(restoring: Bool) async throws -> ConfiguredBootstrapContinuation {
+        guard let agreements else { throw CommunityError.agreements }
+        try await prepareEntry()
+        let session = try await client.auth.session
+        guard !session.user.isAnonymous, let method = session.user.appMetadata["sign_in_method"]?.stringValue,
+              ["device", "password"].contains(method) else { throw CommunityError.unavailable }
+        return try await finishEntry(session, revision: agreements.revision, restoring: restoring)
+    }
+
+    private func prepareEntry() async throws {
         while let leavingToken, client.auth.currentSession?.accessToken == leavingToken {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         restoredEntry = false
         entrySnapshot = nil
-        guard let agreements else { throw CommunityError.agreements }
-#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
-        if let fixture = ModerationAcceptanceFixture.shared {
-            memberID = fixture.viewer
-            return .standalone
-        }
-#endif
         guard configuration.url.absoluteString == SupabaseIntegrationContract.projectURLString else {
             throw CommunityError.configuration
         }
-        EntryPush.shared.registerAfterConsent()
         try await EntryConnection.shared.wait(for: configuration.url)
-        let credential = try DeviceCredential.loadOrCreate()
-        let session: Session
-        if client.auth.currentSession?.user.email == credential.email {
-            do {
-                session = try await client.auth.session
-            } catch let error as AuthError where [.sessionExpired, .sessionNotFound, .refreshTokenNotFound, .refreshTokenAlreadyUsed].contains(error.errorCode) {
-                session = try await client.auth.signIn(email: credential.email, password: credential.password)
-            }
-        } else {
-            do {
-                session = try await client.auth.signIn(email: credential.email, password: credential.password)
-            } catch let error as AuthError where error.errorCode == .invalidCredentials {
-                try await provisionDeviceAccount(credential, agreementRevision: agreements.revision)
-                session = try await client.auth.signIn(email: credential.email, password: credential.password)
+    }
+
+    private func finishEntry(_ session: Session, revision: String, restoring: Bool) async throws -> ConfiguredBootstrapContinuation {
+        try Task.checkCancellation()
+        let legacyAlias = session.user.appMetadata["legacy_device_alias"]?.stringValue
+        let usesLegacyCredential = legacyAlias != nil || session.user.appMetadata["sign_in_method"]?.stringValue == "device"
+        if usesLegacyCredential, let previous = try DeviceCredential.existing() {
+            let linked = legacyAlias == previous.email
+            if linked || session.user.email == previous.email {
+                try DeviceCredential.preserveLegacyInstallation(for: session.user.id)
+                if linked { DeviceCredential.remove() }
             }
         }
-        guard !session.user.isAnonymous, session.user.email == credential.email else { throw CommunityError.invalidResponse }
         let sessionID = try EntrySnapshot.sessionID(session.accessToken)
-        var snapshot = try await bootstrapEntry(account: session.user.id, session: sessionID, revision: agreements.revision)
+        var snapshot = try await bootstrapEntry(account: session.user.id, session: sessionID, revision: revision)
         let configuration = try snapshot.configuration().route
         // The live route decides whether the community is available. Carry forward
         // only the proof; the portal checks it against the new channel and exact URL.
         if restoring, case .external = configuration {
-            let previous = try EntrySnapshot.load(account: session.user.id, session: sessionID, revision: agreements.revision)
+            let previous = try EntrySnapshot.load(account: session.user.id, session: sessionID, revision: revision)
             snapshot.displayedPageProof = previous?.displayedPageProof
         }
         try Task.checkCancellation()
@@ -318,26 +435,6 @@ final class CommunityAPI {
         shortCountCache.removeAll()
     }
 
-    private func provisionDeviceAccount(_ credential: DeviceCredential, agreementRevision: String) async throws {
-        let endpoint = configuration.url.appendingPathComponent("functions/v1/device-sign-in")
-        var request = URLRequest(url: endpoint, timeoutInterval: 15)
-        request.httpMethod = "POST"
-        request.setValue(configuration.publishableKey, forHTTPHeaderField: "apikey")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode([
-            "credential": credential.password,
-            "agreement_revision": agreementRevision
-        ])
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw CommunityError.invalidResponse }
-        switch response.statusCode {
-        case 204: return
-        case 409: throw CommunityError.agreements
-        case 429: throw CommunityError.invalidInput("Too many sign-in attempts. Please try again shortly.")
-        default: throw CommunityError.request(response.statusCode)
-        }
-    }
-
     func beginSignOut() {
         guard let token = client.auth.currentSession?.accessToken, leavingToken != token else { return }
         leavingToken = token
@@ -356,12 +453,15 @@ final class CommunityAPI {
         } catch CommunityError.request(404) {
             // The earlier backend has no Cosplay uploads to remove.
         }
+        let deletedEmail = client.auth.currentSession?.user.email
         try await write("rpc/delete_my_account", method: "POST", body: [:])
         memberID = nil
         resetSafety()
         shortCountCache.removeAll()
         try? await client.auth.signOut(scope: .local)
-        DeviceCredential.remove()
+        if let previous = try? DeviceCredential.existing(), previous.email == deletedEmail {
+            DeviceCredential.remove()
+        }
     }
 
     private func removeAccountMedia(rpc: String, bucket: String) async throws {

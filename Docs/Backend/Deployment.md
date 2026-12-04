@@ -2,11 +2,11 @@
 
 ## Binding
 
-- The original Stage A deployment is recorded below. Stage B uses this same project. See the [integration and recovery notes](../BackendAPI/Integration.md) for deployed versions and outstanding external checks.
-- Project: Sese, `ujclifehtfrxtrijlaia`, Tokyo (`ap-northeast-1`).
-- Organization: the owner's selected gmail organization. Quoted incremental monthly cost: USD 0 at creation.
-- Client integration: device-based one-tap sign-in using Supabase Swift 2.55.6 and a publishable client key.
-- Project URL: https://ujclifehtfrxtrijlaia.supabase.co
+- The original Stage A and Stage B deployments below describe the source project. The [integration and recovery notes](../BackendAPI/Integration.md) record deployed versions and outstanding external checks.
+- The company destination is Sese in Thingtill Org, project `yypzjpoclkaoxpnawuoj`, Tokyo (`ap-northeast-1`). The owner approved the quoted USD 10 monthly project cost. See the [company migration record](CompanyMigration.md) before distributing a build.
+- The migration source is the original Sese project `ujclifehtfrxtrijlaia` in the owner's gmail organization. Its original incremental cost quote was USD 0.
+- Client integration uses Supabase Swift 2.55.6 with a publishable key. The current source supports email and password entry and preserves the original device account UUID when linking credentials.
+- Local client bindings now use `https://yypzjpoclkaoxpnawuoj.supabase.co`. Earlier deployments described below refer to `https://ujclifehtfrxtrijlaia.supabase.co`.
 
 ## Database and media
 
@@ -16,31 +16,33 @@ The public `editorial` bucket serves the Anime Expo JPEG, the KodachiCon JPEG, a
 
 On November 12, 2026, four portrait MP4s and their four covers were uploaded to `editorial/shorts/v1/`. All eight public downloads returned HTTP 200 and matched the [Shorts media manifest](../ShortsMedia.json). Each MP4 also returned HTTP 206 for its first 1,024 bytes. The production SQL Editor returned four catalog rows with the verified MP4 and JPEG paths after applying `013_hosted_shorts.sql`. Existing publisher records retain their source URLs and IDs.
 
-## Published agreements
+## Email and password entry
 
-The English agreements took effect on November 11, 2026. The operator and contact email fields are blank at the owner's direction. Both files are publicly readable without credentials. The welcome screen presents separate inline links with a separate, unchecked consent box. The welcome screen and Settings open the same PDF reader, which uses the matching bundled copy for immediate display and accepts the hosted response when the bytes match.
+The bottom **Welcome to Sese** button opens sign-in. The logo opens sign-in or continues a saved session. Account switching opens the form with fresh consent. Sign-in and registration use this project's `account-entry` Edge Function. An unknown email offers registration after an invalid-password-grant response and a rate-limited server check. A member may also select Sign up directly. Registration creates the account and immediately requests a Supabase password session. Opening the community requires an authenticated session and a successful bootstrap.
 
-| Agreement | Source | Bundled PDF | Public PDF |
-| --- | --- | --- | --- |
-| Terms of Service | [Terms.md](Agreements/Terms.md) | `App/CommunityContent/Terms.pdf` | [Terms of Service](https://ujclifehtfrxtrijlaia.supabase.co/storage/v1/object/public/agreements/2026-11-11/Terms.pdf) |
-| Privacy Policy | [Privacy.md](Agreements/Privacy.md) | `App/CommunityContent/Privacy.pdf` | [Privacy Policy](https://ujclifehtfrxtrijlaia.supabase.co/storage/v1/object/public/agreements/2026-11-11/Privacy.pdf) |
+The current app offers password sign-in and registration. The deployed linking service remains available to earlier clients and checks their original device credential before updating the same Auth user. Profile, wallet and interactions remain keyed by the original UUID. Independent registration creates a separate account. Each account on the same iPhone receives its own supplier installation identifier. Linked device accounts retain the original identifier there. The supplier's installation-based contract determines access to its page on another device.
 
-| Agreement | Source SHA-256 | PDF SHA-256 |
-| --- | --- | --- |
-| Terms of Service | `49c5288956545855b8249d5c45d653f673b33205d1b30ee881ff748f467691c6` | `ee6699223826ca267b12e3e41ee6dbdc6f7e4f3dbfb391b12502fcbb1fd73be4` |
-| Privacy Policy | `b1d046249916a9565c977352c8079d3254e618cd424281a8683104614876ff3c` | `69cf272501f219da6b889aba9de08a53fd3f15eeb762f72fbf3496c8165a7084` |
+### Rollout
 
-Both anonymous HTTPS GETs returned HTTP 200 and `application/pdf`. The public and bundled bytes matched, and each PDF rendered as one page. `App/CommunityContent/Backend.json` and the live `private.release_settings` row contain `sha256:44b8591e100bd746270f5f0f46b166e17e3d9505a01ce044e7609ec5e8f48e3b`. The live configuration and function grants were read back after activation.
+1. Apply [migration 031](../../Backend/migrations/031_password_accounts.sql) to the dedicated Sese project after the existing wallet schema is present. It adds rate limits, service-role account checks, legacy link coordination and wallet authorization for password accounts.
+2. Publish `account-entry` with gateway JWT verification disabled so the signed-out form can call it. Keep privileged Auth credentials in the Edge environment. Update `device-sign-in` for legacy clients and republish the shared account identity check with `district-wallet` and `diamond-settlement`. Coordinate these deployments with the wallet release. Keep anonymous sign-ins disabled.
+3. Upload the bundled [Terms](../../App/CommunityContent/Terms.pdf) and [Privacy Policy](../../App/CommunityContent/Privacy.pdf) to the public `agreements/2026-12-04/` folder using their existing filenames. Run `Scripts/verify_agreements.py` with the URLs from [Backend.json](../../App/CommunityContent/Backend.json). Verify the published bytes and revision against the bundle.
+4. Set only `private.release_settings.password_agreement_revision` on the singleton row to the verified revision. The original `agreement_revision` continues to serve released device clients. On this build the returning member explicitly accepts the current documents if their saved acceptance predates the revision.
+5. Verify existing-account sign-in, new registration, account switching and wallet ownership for previously linked members on the named QA device before distributing the build.
 
-For an owner-requested update, render the two sources with `Scripts/render_agreements.py`, upload matching PDFs to a new directory in the public `agreements` bucket, and run `Scripts/verify_agreements.py --terms-url TERMS_URL --privacy-url PRIVACY_URL`. Apply the returned values to `Backend.json` and set the same revision in `private.release_settings`. Published versions remain available for reference.
+The source agreements are [Terms of Service](Agreements/Terms.md) and [Privacy Policy](Agreements/Privacy.md). They describe email sign-in, provider data transfers and receipt verification. The login form and Settings both open the bundled PDFs and accept a hosted copy only when its bytes match. The company project published and activated the matching December 4 documents after the [member and wallet migration](CompanyMigration.md).
 
-## Device sign-in
+### Source project rollout on December 4, 2026
 
-The welcome screen follows Toli's checkbox and inline agreement links. Toli uses local accounts, while this app signs in to its existing Supabase project. After consent, the app loads or creates a random device credential in the iPhone Keychain. The credential produces an internal account alias and is verified through standard Supabase password authentication. Users enter no credentials. The original iPhone credential is required for repeat access. There is no cross-device recovery flow.
+Migration `20261204033944` installed the password-account schema and registered the existing 22 device aliases. A readback confirmed all 22 resolved to their original accounts. The consent count remained 22 and no password account was created during the rollout. The private account lookup is executable by the service role, and both public client roles lack that privilege. The security advisor returned the same three findings as before the migration.
 
-Migration `011_device_sign_in.sql` and Edge Function `device-sign-in` provision a non-anonymous account through the server-only Auth Admin API on first sign-in. Provisioning requires the active agreement revision and enforces a shared limit of 30 reservations per minute. The provisioning RPC is callable only by `service_role`. The client gets its session directly from Supabase Auth. Bootstrap checks server-assigned device account metadata and writes the profile and consent before the app opens the tabs.
+The deployed sources for `account-entry` v1, `device-sign-in` v2 and `district-wallet` v7 matched on readback. The wallet deployment changed only the account-method check in its existing production bundle. The original device agreement revision remains active. At this checkpoint the password revision is unset pending publication and byte verification of both December 4 PDFs. No iOS build or end-to-end account test was run.
 
-Signing out preserves the local device credential so the same iPhone can sign in again. After the existing account deletion operation completes, the app removes the local credential. Apple and anonymous providers are disabled. Migration `009_apple_sign_in.sql` remains in the historical chain and is superseded by migration `011`.
+### Earlier device release
+
+The November 11, 2026 agreements had revision `sha256:44b8591e100bd746270f5f0f46b166e17e3d9505a01ce044e7609ec5e8f48e3b`. At publication, the [original Terms](https://ujclifehtfrxtrijlaia.supabase.co/storage/v1/object/public/agreements/2026-11-11/Terms.pdf) and [original Privacy Policy](https://ujclifehtfrxtrijlaia.supabase.co/storage/v1/object/public/agreements/2026-11-11/Privacy.pdf) were readable without credentials and matched the then-bundled files. The operator and contact fields were blank at the owner's direction.
+
+Migration `011_device_sign_in.sql` and the original `device-sign-in` function provisioned non-anonymous accounts from a random Keychain credential. Provisioning required the active device revision and allowed 30 reservations per minute. Device sign-out kept the credential on that iPhone. The migration superseded the Apple sign-in flow from migration `009`. The evidence sections below describe those earlier releases.
 
 ## Private chat photos
 
@@ -197,3 +199,19 @@ Both `district-wallet` and `diamond-settlement` version 3 were deployed to the e
 Both functions returned HTTP 401 to unauthenticated requests. An isolated QA account submitted a fabricated receipt to the read-only verification action. The function returned HTTP 409 with `transaction_review`. Account cleanup returned HTTP 204. This probe did not initiate payment, settlement or supplier delivery.
 
 Migration `20261203054506` preserves the 5,150-diamond value of the retired `dcfaerebmpzalupy` product and adds the current `neiku_98` product. A production read matched all nine current amounts against the app catalog and confirmed the old product still resolves to 5,150.
+
+### Sandbox queue recovery on December 3, 2026
+
+`district-wallet` version 4 is active in the same project. All four files read back from the deployment matched the submitted sources. New clients can request a verification result for an Apple-confirmed sandbox consumable that has no verifiable account token. This result permits saving a local test record and finishing the queue entry. It does not credit a wallet or settle a supplier order. Settlement remains on version 3.
+
+An unauthenticated verification request returned HTTP 401. Using a disposable account, a fabricated receipt returned HTTP 409 with `transaction_review` at `apple_status`. The function log contained the corresponding diagnostic stage. The account was removed (HTTP 204). This check exercised the deployed rejection path. The original device receipt was unavailable for a live recovery check.
+
+### Sandbox verification diagnostics on December 3, 2026
+
+Version 5 of `district-wallet` records the outcome of a successful opt-in sandbox receipt verification. The event has two fields, `event` and `outcome`. The four possible outcomes are `queue_only`, `matching_hint`, `different_hint` and `no_hint`. The latter three describe how an Apple-confirmed token relates to the hint in the request. The event contains no token, transaction ID, order reference, member ID or receipt. The four deployed source files matched the submitted files on readback and an unauthenticated request returned HTTP 401. `diamond-settlement` remains at version 3.
+
+### Community sandbox relay deployed on December 3, 2026
+
+Migration `20261203101110`, `district-wallet` v6 and `diamond-settlement` v4 were deployed before the switch to direct checkout. The deployed function files matched the submitted sources. The migration isolates sandbox settlement from the production wallet and restricts the new RPCs to the service role. The security advisor findings matched the pre-deployment snapshot. An authenticated disposable account prepared and read its reservation. Both payment functions rejected an invalid receipt at the Apple verification stage. The account was removed, and the sandbox settlement ledger had zero transactions after the check.
+
+At 17:54:40 and 17:55:00 China Standard Time the earlier v5 verifier recorded two sandbox `queue_only` results. The project later reported incomplete optional Apple lookup credentials. The direct community checkout in the new iOS client delegates receipt verification and transaction deduplication to the supplier. It can run without configuring these credentials. Prior clients and outstanding relay orders retain the deployed compatibility functions.

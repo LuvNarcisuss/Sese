@@ -976,6 +976,12 @@ final class WalletPage: CityPage {
             if let ledgerFailure { showStatus(ledgerFailure) }
             else if previousFailure != nil { showStatus(nil) }
             balance.text = ledger.balance.formatted()
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+            if AcceptanceStorage.scope != nil, let verified = wallet.verifiedAcceptanceBalance,
+               verified.member == memberID, verified.amount == ledger.balance, let host = api.configuration.url.host {
+                balance.accessibilityValue = "\(host)/\(memberID.uuidString.lowercased())/\(verified.amount)"
+            }
+#endif
             if ledger.purchases.isEmpty { history.addArrangedSubview(Theme.empty("No purchases yet", "Completed purchases appear here.")) }
             for purchase in ledger.purchases {
                 let row = Theme.stack([

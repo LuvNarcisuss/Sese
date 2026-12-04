@@ -1,5 +1,7 @@
 # Media and typography
 
+The local media manifest targets the company Sese project `yypzjpoclkaoxpnawuoj`. After importing the source catalog and copying the editorial objects, apply the [catalog URL update](../Backend/operations/company-catalog-urls.sql) in the company database. Verify object paths, SHA-256 digests and MP4 range responses against the manifest. The dated checks below record the deployment they examined.
+
 ## Hosted Shorts
 
 The default Shorts feed uses 9:16 H.264 MP4s and matching JPEG covers from the public `editorial/shorts/v1/` prefix. Each clip is 720 × 1280, 30 fps and silent. The [Shorts media manifest](ShortsMedia.json) records authors, exact source URLs, licenses, excerpt timing, and SHA-256 digests.
@@ -69,7 +71,7 @@ The interactive city map uses an ImageGen 4:3 aerial illustration of City Center
 ## Storage and build delivery
 
 - The two gallery photos and 21 generated images are stored in Sese's `editorial` bucket. The gallery, member avatar choices, and interface artwork load over HTTPS with an in-memory image cache. Chat attachments use the private `chat-photos` bucket.
-- The Xcode target decodes `Configuration/AppIcon.base64` and verifies the launcher SHA-256 in `Docs/Artwork.json` before asset catalog compilation. The owner-supplied launcher is preserved as a tracked text build input; the reconstructed `AppIcon.appiconset/Art.png` remains ignored. Icon preparation works offline and never downloads the superseded launcher.
+- The Xcode target decodes `Configuration/AppIcon.base64` and verifies the launcher SHA-256 in `Docs/Artwork.json` before asset catalog compilation. The owner-supplied launcher is preserved as a tracked text build input; the reconstructed PNGs in `AppIcon.appiconset` and `EntryLogo.imageset` remain ignored. The welcome and account screens share this bundled image. Icon preparation works offline and never downloads the superseded launcher.
 - For Shorts replacements, download a licensed source into a temporary directory. Inspect representative frames and export a 9:16 fast-start MP4 and a matching JPEG. Upload both to a versioned Storage path and verify public HTTPS, SHA-256, and MP4 byte-range support before switching catalog references. Record the source, license and edits in the manifest, then remove the temporary copies. Keep image and video payloads out of Git.
 
 ## Shared icon artwork

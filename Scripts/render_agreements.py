@@ -10,7 +10,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import Paragraph, SimpleDocTemplate
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "Docs" / "Backend" / "Agreements"
@@ -44,8 +44,6 @@ def render(name):
             story.append(Paragraph(escape(line), STYLES["status"]))
         elif line:
             story.append(Paragraph(escape(line), STYLES["body"]))
-        else:
-            story.append(Spacer(1, 1 * mm))
     doc = SimpleDocTemplate(str(destination), pagesize=A5, title=name,
                             leftMargin=13 * mm, rightMargin=13 * mm, topMargin=11 * mm,
                             bottomMargin=9 * mm, invariant=True)

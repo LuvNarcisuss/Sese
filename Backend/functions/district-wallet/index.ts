@@ -1,4 +1,4 @@
-import { fail, jws, obj, product, purchaseContext, rpc, tx, uuid, WalletFailure, walletEndpoint } from "../_shared/district-api.ts";
+import { fail, jws, obj, product, purchaseContext, rejectReceipt, rpc, tx, uuid, WalletFailure, walletEndpoint } from "../_shared/district-api.ts";
 import type { Fields, Identity } from "../_shared/district-api.ts";
 import { lookupReceiptPurchase, productionVerifier, verifyPurchase } from "../_shared/apple-transactions.ts";
 import { bundle, receiptData, receiptPurchase, verifyAppReceipt } from "../_shared/store-receipts.ts";
@@ -72,31 +72,47 @@ async function legacyWallet(member: Identity, input: Fields) {
   };
 }
 
+function logSandboxVerification(outcome: "queue_only" | "matching_hint" | "different_hint" | "no_hint") {
+  console.info(JSON.stringify({ event: "wallet_sandbox_receipt_verified", outcome }));
+}
+
+let loggedSandboxLookup = false;
+
 async function verifyReceipt(member: Identity, input: Fields) {
   const transaction = tx(input.storeTransaction), productID = product(input.catalogPack);
   const quantity = input.packQuantity;
   if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 1 || quantity > 10) fail();
   const hint = input.intentID === undefined ? undefined : uuid(input.intentID);
   const app = await verifyAppReceipt(receiptData(input.storeReceipt), bundle(input.bundleID));
-  const purchase = await receiptPurchase(app, transaction, productID, lookupReceiptPurchase);
+  const recoveringSandbox = input.sandboxQueueRecovery === true && app.environment === "Sandbox";
+  const purchase = await receiptPurchase(app, transaction, productID, lookupReceiptPurchase, recoveringSandbox);
+  if (purchase.quantity !== quantity) rejectReceipt("ownership_conflict", "transaction_quantity");
+  const details = { storeEnvironment: app.environment, bundleID: app.bundleID, storeTransaction: transaction,
+    catalogPack: productID, packQuantity: purchase.quantity, purchaseDate: purchase.purchaseDate };
   const token = purchase.accountToken;
-  if (purchase.quantity !== quantity || (hint && hint !== token)) fail("ownership_conflict");
+  if (!token) {
+    if (!recoveringSandbox) rejectReceipt("transaction_review", "account_token");
+    logSandboxVerification("queue_only");
+    return { ...details, sandboxQueueOnly: true };
+  }
+  if (hint && hint !== token && !recoveringSandbox) rejectReceipt("ownership_conflict", "account_token");
   if (token !== member.actor) {
     try {
       const reservation = await rpc("district_wallet_action", { ...member, body: { action: "intent", intentID: token } });
       if (reservation.intentID !== token || reservation.catalogPack !== productID || reservation.packQuantity !== quantity) {
-        fail("ownership_conflict");
+        rejectReceipt("ownership_conflict", "reservation");
       }
     } catch (error) {
       // Earlier sandbox orders only have the UUID persisted on the purchasing device.
-      if (!(app.environment === "Sandbox" && hint === token && error instanceof WalletFailure &&
-            error.message === "intent_not_found")) throw error;
+      if (!(error instanceof WalletFailure) || error.message !== "intent_not_found") throw error;
+      if (recoveringSandbox || app.environment !== "Sandbox" || hint !== token) rejectReceipt("intent_not_found", "reservation");
     }
   }
-  return {
-    storeEnvironment: app.environment, bundleID: app.bundleID, storeTransaction: transaction, catalogPack: productID,
-    packQuantity: purchase.quantity, purchaseDate: purchase.purchaseDate, appAccountToken: token,
-  };
+  if (recoveringSandbox) {
+    const outcome = hint === undefined ? "no_hint" : hint === token ? "matching_hint" : "different_hint";
+    logSandboxVerification(outcome);
+  }
+  return { ...details, appAccountToken: token };
 }
 
 Deno.serve(walletEndpoint(async (member, input) => {
@@ -106,9 +122,22 @@ Deno.serve(walletEndpoint(async (member, input) => {
     case "migrate": body = await legacyWallet(member, input); break;
     case "balance": body = { action: "balance" }; break;
     case "intent": body = { action: "intent", intentID: uuid(input.intentID) }; break;
-    case "prepare": body = { action: "prepare", ...purchaseContext(input, true) }; break;
+    case "prepare": {
+      body = { action: "prepare", ...purchaseContext(input, true) };
+      if (input.sandboxFulfillment === true) {
+        if (body.orderSource !== "communityOrder" || !body.districtOrder) fail();
+        body.sandboxFulfillment = true;
+      }
+      break;
+    }
     case "spend": body = { action: "spend", kind: input.kind, id: districtID(input.kind, input.id) }; break;
     default: return fail();
   }
-  return rpc("district_wallet_action", { ...member, body });
+  const data = await rpc("district_wallet_action", { ...member, body });
+  if (!loggedSandboxLookup && body.action === "prepare" && data.sandboxFulfillment === true) {
+    const configured = ["SESE_STORE_ISSUER_ID", "SESE_STORE_KEY_ID", "SESE_STORE_SIGNING_KEY"].every(key => !!Deno.env.get(key));
+    console.info(JSON.stringify({ event: "wallet_sandbox_binding_lookup", configured }));
+    loggedSandboxLookup = true;
+  }
+  return data;
 }, input => input.action !== "verifyReceipt"));

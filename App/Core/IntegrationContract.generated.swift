@@ -61,7 +61,7 @@ enum ConfiguredAuthContinuation: Equatable {
 }
 
 enum SupabaseIntegrationContract {
-    static let projectURLString: String = "https://ujclifehtfrxtrijlaia.supabase.co"
+    static let projectURLString: String = "https://yypzjpoclkaoxpnawuoj.supabase.co"
     static let bootstrapFunction: String = "community-entry"
     static let purchaseFunction: String = "diamond-settlement"
     static let backendOriginField: String = "communityOrigin"

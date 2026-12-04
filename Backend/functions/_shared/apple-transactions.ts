@@ -1,7 +1,8 @@
 import { AppStoreServerAPIClient, Environment, SignedDataVerifier } from "npm:@apple/app-store-server-library@3.1.0";
 import { Buffer } from "node:buffer";
 import type { AppReceipt, ReceiptPurchase } from "./store-receipts.ts";
-import { fail, jws, obj, uuid } from "./district-api.ts";
+import { receiptAccountToken } from "./store-receipts.ts";
+import { fail, jws, obj, rejectReceipt } from "./district-api.ts";
 
 const currentBundle = "im.seex.sao2";
 const previousBundle = "com.sese.citycommunit";
@@ -59,27 +60,31 @@ export async function verifyPurchase(
 }
 
 // This path supplies Apple-confirmed ownership and product type if the receipt response omits them.
-export async function lookupReceiptPurchase(app: AppReceipt, transaction: string): Promise<ReceiptPurchase> {
+export async function lookupReceiptPurchase(app: AppReceipt, transaction: string, allowMissingToken: boolean): Promise<ReceiptPurchase | undefined> {
   const issuer = Deno.env.get("SESE_STORE_ISSUER_ID");
   const keyID = Deno.env.get("SESE_STORE_KEY_ID");
   const key = Deno.env.get("SESE_STORE_SIGNING_KEY");
-  if (!issuer || !keyID || !key) fail("transaction_review");
+  if (!issuer && !keyID && !key) return undefined;
+  if (!issuer || !keyID || !key) rejectReceipt("transaction_review", "server_api_credentials");
   const environment = app.environment === "Production" ? Environment.PRODUCTION : Environment.SANDBOX;
-  if (environment === Environment.PRODUCTION && !app.appleID) fail("transaction_review");
+  if (environment === Environment.PRODUCTION && !app.appleID) rejectReceipt("transaction_review", "app_identity");
   let signed;
   try {
     const client = new AppStoreServerAPIClient(key.replace(/\\n/g, "\n"), keyID, issuer, app.bundleID, environment);
     signed = (await client.getTransactionInfo(transaction)).signedTransactionInfo;
-  } catch { fail("service_unavailable"); }
-  if (typeof signed !== "string") fail("transaction_review");
+  } catch { rejectReceipt("service_unavailable", "server_api_request"); }
+  if (typeof signed !== "string") rejectReceipt("transaction_review", "server_api_transaction");
   const verifier = new SignedDataVerifier([appleRoot], true, environment, app.bundleID, app.appleID);
+  let evidence;
   try {
-    const evidence = await verifier.verifyAndDecodeTransaction(signed);
-    if (evidence.bundleId !== app.bundleID || evidence.environment !== environment || evidence.transactionId !== transaction ||
-        evidence.type !== "Consumable" || evidence.inAppOwnershipType !== "PURCHASED" || evidence.revocationDate != null ||
-        evidence.revocationReason != null || typeof evidence.productId !== "string" || !Number.isSafeInteger(evidence.quantity) ||
-        typeof evidence.purchaseDate !== "number" || !Number.isSafeInteger(evidence.purchaseDate)) fail();
-    return { accountToken: uuid(evidence.appAccountToken), transaction, product: evidence.productId,
-      quantity: evidence.quantity!, purchaseDate: evidence.purchaseDate };
-  } catch { fail("transaction_review"); }
+    evidence = await verifier.verifyAndDecodeTransaction(signed);
+  } catch { rejectReceipt("transaction_review", "server_api_signature"); }
+  if (evidence.bundleId !== app.bundleID || evidence.environment !== environment || evidence.transactionId !== transaction ||
+      evidence.type !== "Consumable" || evidence.inAppOwnershipType !== "PURCHASED" || evidence.revocationDate != null ||
+      evidence.revocationReason != null || typeof evidence.productId !== "string" || !Number.isSafeInteger(evidence.quantity) ||
+      typeof evidence.purchaseDate !== "number" || !Number.isSafeInteger(evidence.purchaseDate)) {
+    rejectReceipt("transaction_review", "server_api_transaction");
+  }
+  const accountToken = allowMissingToken && evidence.appAccountToken == null ? undefined : receiptAccountToken(evidence.appAccountToken);
+  return { accountToken, transaction, product: evidence.productId, quantity: evidence.quantity!, purchaseDate: evidence.purchaseDate };
 }

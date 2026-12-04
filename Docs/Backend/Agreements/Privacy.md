@@ -1,22 +1,24 @@
 # Privacy Policy
 
-Effective November 11, 2026
+December 4, 2026 edition
 
 ## Account and activity
 
-One-tap sign-in uses a random credential stored in this iPhone's Keychain. Supabase stores an internal account identifier and password verifier. Sign-in does not collect a personal email address. Supabase also hosts your session, consent, profile, follows, blocks, likes, saves, comments, submissions, messages, chat photos, and reports. Hosting receives IP addresses and request metadata.
+Supabase authenticates your email and password. It stores a password verifier, account ID, session, consent, profile, interactions, submissions, chats, photos and reports. Hosting receives IP addresses and request metadata. Earlier accounts can be linked using a credential on the original iPhone.
 
-## Visibility and external services
+## Visibility and community services
 
-Discoverable profiles can appear to signed-in members. Public comments and approved submissions can be seen by eligible members. Conversation participants can read messages and photos. The app resizes the selected photo and omits its original metadata before upload. Authorized operators may access data to investigate abuse. When you open a linked video or external source, that provider processes the visit under its own policies.
+Eligible members can see discoverable profiles, comments and approved submissions. Anyone with a Cosplay media link can open it. Conversation participants can view shared photos. Sese resizes chat photos and removes their original metadata before upload. Authorized operators may review reports and content. External links use their providers' policies.
+
+To open the community, Supabase sends the app version, installation identifier, available push token and subscription mode to sese.huisgdd.top. Your sign-in email and password stay with the account service. Calls on center.hkguimao.com use the camera and microphone with your permission.
 
 ## Purchases
 
-Apple processes payments. The app uses verified StoreKit transaction details to credit diamonds. The transaction identifier, purchased pack, diamond amount, and purchase time are kept with the wallet on your device. The app does not receive your full payment card number.
+Apple processes payments and keeps your full card number private. For a new community order, this iPhone sends the app version, installation identifier, order number, Apple transaction ID and full app receipt to sese.huisgdd.top to verify payment and credit your balance. The receipt can include other purchases in this app. Native purchases and earlier orders use Supabase for verification. Wallet records include purchase and transaction details on the device and with the relevant service.
 
 ## Your choices and deletion
 
-Use Settings to edit your profile, change directory visibility, manage blocks, sign out, or delete your account. Signing out or uninstalling does not itself delete cloud data. Account deletion removes your service identity, community records, and photos in your conversations. App Store records are controlled by Apple. Previously exported or independently stored copies remain outside these controls.
+In Settings you can edit your profile, change its visibility, manage blocks, sign out or delete your account. Signing out or uninstalling keeps your cloud data. Deletion removes your identity, community records and chat photos. Apple retains App Store records. Others may retain copies they previously saved.
 
 ## Contact
 

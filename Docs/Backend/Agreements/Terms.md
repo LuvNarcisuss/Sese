@@ -1,6 +1,6 @@
 # Terms of Service
 
-Effective November 11, 2026
+December 4, 2026 edition
 
 ## The community
 
@@ -8,7 +8,7 @@ This independently operated fan community provides short-video discovery, an ill
 
 ## Your account
 
-One-tap sign-in creates or opens a community account using a credential stored on this iPhone. Keep access to that credential to return to your account. A new device or loss of the credential can prevent recovery. Your wallet balance is kept on the purchasing device. You can edit your profile, choose whether it appears in the member directory, block other members, or request account deletion in Settings.
+Use your email address and password to sign in. On the original iPhone, eligible members can link an earlier device account to an email address and keep their profile and purchases. Keep your password private. Use Settings to manage your profile, block members, or request account deletion.
 
 ## Member content and conduct
 
@@ -16,7 +16,7 @@ Share material you have permission to use. When you submit a video link, you all
 
 ## Wallet
 
-Apple handles purchases of diamond packs through in-app purchase. Store availability and prices appear in the purchase screen when configured. Diamonds are a digital balance associated with the purchasing account on this device. They have no cash value and cannot be transferred. Contact Apple for App Store billing and refund requests.
+Apple handles purchases of diamond packs through in-app purchase. Store availability and prices appear in the purchase screen when configured. Diamonds belong to the purchasing account. The community provider manages purchases made through its page. They have no cash value and cannot be transferred. Contact Apple for App Store billing and refund requests.
 
 ## Contact
 

@@ -31,7 +31,13 @@ final class CommunityPortal {
     private var overlay: UIWindow?
     private var page: CommunityPortalPage?
     private weak var dialog: ThemedDialog?
+    private struct PaymentOrder: Equatable {
+        let productID: String
+        let reference: String?
+    }
     private weak var paymentStatus: UIView?
+    private var paymentStatusOrder: PaymentOrder?
+    private var deferredPaymentStatus: (message: String, offersRetry: Bool)?
 
     init(window: UIWindow, api: CommunityAPI, wallet: Wallet, showHome: @escaping () -> Void,
          onExpiry: @escaping () -> Void) {
@@ -40,6 +46,15 @@ final class CommunityPortal {
         self.wallet = wallet
         self.showHome = showHome
         self.onExpiry = onExpiry
+        NotificationCenter.default.addObserver(self, selector: #selector(communityOrderDelivered(_:)),
+                                               name: Wallet.communityOrderDelivered, object: wallet)
+    }
+
+    @objc private func communityOrderDelivered(_ notice: Notification) {
+        guard let account = notice.userInfo?["member"] as? UUID, member == account,
+              current(generation), externalRoute, let productID = notice.userInfo?["productID"] as? String else { return }
+        let order = PaymentOrder(productID: productID, reference: notice.userInfo?["reference"] as? String)
+        if paymentStatusOrder == order { clearPaymentStatus() }
     }
 
     func enter(_ config: ConfiguredBootstrapContinuation) async throws {
@@ -269,6 +284,9 @@ final class CommunityPortal {
 
     func becameActive() {
         guard current(generation) else { return }
+        if let status = deferredPaymentStatus {
+            showPaymentStatus(status.message, order: paymentStatusOrder, offersRetry: status.offersRetry)
+        }
         if verifyOnForeground {
             verifyOnForeground = false
             if externalRoute { verifyAvailability() }
@@ -304,7 +322,7 @@ final class CommunityPortal {
         deadline = nil
         purchase?.cancel()
         purchase = nil
-        paymentStatus?.removeFromSuperview()
+        clearPaymentStatus()
         notices?.stop()
         notices = nil
         dialog?.dismiss(animated: false)
@@ -342,6 +360,14 @@ final class CommunityPortal {
                     catch { EntrySnapshot.clear() }
                 }
                 pageToRemember = matches ? raw : nil
+                // A reattached channel can announce the same entry while its web app is on the recharge screen.
+                if page?.isPresentingEntry(url) == true {
+                    pendingURL = nil
+                    readyDocument = page?.finished == true
+                    settle()
+                    return
+                }
+                if pendingURL?.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) == true { return }
                 log.info("Verified community page event")
                 pendingURL = url
                 readyDocument = false
@@ -456,27 +482,76 @@ final class CommunityPortal {
         guard purchase == nil, let member, let scene = window?.windowScene,
               scene.activationState == .foregroundActive else { return }
         let attempt = generation
-        paymentStatus?.removeFromSuperview()
+        let order = PaymentOrder(productID: productID, reference: reference)
+        clearPaymentStatus()
+        paymentStatusOrder = order
         purchase = Task { [weak self] in
             guard let self, current(attempt), !Task.isCancelled else { return }
             defer { if current(attempt) { purchase = nil } }
             do {
                 let message = try await wallet.purchaseOrder(productID: productID, reference: reference, member: member, in: scene)
-                if let message, current(attempt), !Task.isCancelled { showPaymentStatus(message) }
+                guard current(attempt), !Task.isCancelled, paymentStatusOrder == order else { return }
+                if let message { showPaymentStatus(message, order: order) }
+                else { clearPaymentStatus() }
             } catch {
-                guard current(attempt), !Task.isCancelled else { return }
-                showPaymentStatus(wallet.message(for: error))
+                guard current(attempt), !Task.isCancelled, paymentStatusOrder == order else { return }
+                switch error {
+                case WalletError.evidenceRequired:
+                    showPaymentStatus("The App Store receipt is not available yet.", order: order, offersRetry: true)
+                case WalletError.deliveryPending:
+                    showPaymentStatus("Apple completed your purchase. The community has not confirmed delivery yet.", order: order, offersRetry: true)
+                case WalletError.previousPurchasePending, WalletError.sandboxBindingPending:
+                    showPaymentStatus(wallet.message(for: error), order: order, offersRetry: true)
+                case let failure as EdgeCallError where failure.reason == "transaction_review":
+                    showPaymentStatus(wallet.message(for: failure), order: order, offersRetry: true)
+                default:
+                    showPaymentStatus(wallet.message(for: error), order: order)
+                }
             }
         }
     }
 
-    private func showPaymentStatus(_ message: String) {
-        guard let host = overlay ?? window, host.isKeyWindow, host.windowScene?.activationState == .foregroundActive else { return }
+    private func checkPurchase(for order: PaymentOrder) {
+        guard purchase == nil, let member, current(generation) else { return }
+        let attempt = generation
+        showPaymentStatus("Checking your purchase…", order: order)
+        purchase = Task { [weak self] in
+            guard let self else { return }
+            defer { if current(attempt) { purchase = nil } }
+            do {
+                let status = try await wallet.checkPurchase(for: member, productID: order.productID, reference: order.reference)
+                guard current(attempt), !Task.isCancelled, paymentStatusOrder == order else { return }
+                if let status { showPaymentStatus(status, order: order) }
+                else { clearPaymentStatus() }
+            } catch {
+                guard current(attempt), !Task.isCancelled, paymentStatusOrder == order else { return }
+                showPaymentStatus(wallet.message(for: error), order: order, offersRetry: true)
+            }
+        }
+    }
+
+    private func clearPaymentStatus() {
+        deferredPaymentStatus = nil
         paymentStatus?.removeFromSuperview()
+        paymentStatus = nil
+        paymentStatusOrder = nil
+    }
+
+    private func showPaymentStatus(_ message: String, order: PaymentOrder? = nil, offersRetry: Bool = false) {
+        clearPaymentStatus()
+        paymentStatusOrder = order
+        guard let host = overlay ?? window, host.windowScene?.activationState == .foregroundActive else {
+            deferredPaymentStatus = (message, offersRetry)
+            return
+        }
         let label = Theme.label(message, size: 16)
         label.accessibilityIdentifier = "community.paymentStatus"
-        let banner = Theme.card([label])
-        banner.isUserInteractionEnabled = false
+        var rows: [UIView] = [label]
+        if offersRetry, let order {
+            rows.append(Theme.button("Check purchase") { [weak self] in self?.checkPurchase(for: order) })
+        }
+        let banner = Theme.card(rows)
+        banner.isUserInteractionEnabled = offersRetry
         banner.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(banner)
         let safeArea = host.safeAreaLayoutGuide

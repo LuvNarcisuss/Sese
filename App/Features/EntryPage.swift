@@ -1,208 +1,408 @@
 import PDFKit
 import UIKit
 
-final class EntryPage: UIViewController {
-    enum Mode { case welcome, unavailable }
-    let mode: Mode
-    let api: CommunityAPI?
-    let entered: () async throws -> Void
-    private let status = Theme.label("", size: 16, color: Theme.coral)
-    private weak var consentBox: UIButton?
-    private weak var consentText: UIStackView?
-    private weak var signInButton: UIButton?
+final class EntryPage: UIViewController, UITextFieldDelegate {
+    enum Mode { case signIn, renewConsent, unavailable }
+    enum Action { case signIn, register, renewConsent }
 
-    init(mode: Mode, api: CommunityAPI?, entered: @escaping () async throws -> Void) {
+    private let mode: Mode
+    private let api: CommunityAPI?
+    private let entered: (String, String, Action) async throws -> Void
+    private var action: Action
+    private var working = false
+    private let scroll = ContentScrollView()
+    private let form = Theme.stack(spacing: 10)
+    private let email = Theme.field("Email address")
+    private let password = Theme.field("Password")
+    private let confirmation = Theme.field("Confirm password")
+    private let consent = UIButton(type: .custom)
+    private let agreementLinks = Theme.stack(spacing: 4, axis: .horizontal)
+    private lazy var submit = Theme.button("Sign in", accent: true) { [weak self] in self?.validate() }
+    private lazy var toggle = Theme.button("Sign up") { [weak self] in
+        guard let self else { return }
+        select(action == .signIn ? .register : .signIn)
+    }
+    private weak var editingAlertPassword: UITextField?
+
+    init(mode: Mode, api: CommunityAPI?, entered: @escaping (String, String, Action) async throws -> Void) {
         self.mode = mode
         self.api = api
         self.entered = entered
+        action = mode == .renewConsent ? .renewConsent : .signIn
         super.init(nibName: nil, bundle: nil)
     }
 
-    required init?(coder: NSCoder) { return nil }
+    required init?(coder: NSCoder) { nil }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = Theme.ink
-        let artwork = Theme.artwork("background")
-        artwork.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(artwork)
-        let title = Theme.label(mode == .welcome ? "The city is yours." : "Welcome", size: 39, display: true)
-        let subtitle = Theme.label("Short films, costume craft, and a city worth exploring.", color: Theme.secondary)
-        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Sese"
-        let brand = Theme.label(appName, size: 21, color: Theme.mint, display: true)
-        let stack = Theme.stack([brand, title, subtitle], spacing: 10)
-        if mode == .welcome {
-            let disclosure = Theme.label("For sign-in, Sese sends the app version, installation ID and available push token to sese.huisgdd.top through Supabase. Calls on center.hkguimao.com use your camera and microphone with your permission. Supabase sends your App Store receipt to Apple to verify purchases. For a verified community purchase, Sese also sends the sign-in service the version, installation ID, transaction ID, any order number and receipt. The receipt may include other purchases in this app.", size: 14, color: Theme.secondary)
-            disclosure.numberOfLines = 0
-            stack.addArrangedSubview(disclosure)
-            stack.addArrangedSubview(makeConsentRow())
-            let button = Theme.button("One-tap sign in", accent: true) { [weak self] in self?.beginSignIn() }
-            button.accessibilityIdentifier = "entry.oneTapSignIn"
-#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
-            if ModerationAcceptanceFixture.shared != nil { button.accessibilityIdentifier = "entry.moderationAcceptance" }
-#endif
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
-            stack.addArrangedSubview(button)
-            signInButton = button
-        } else {
-            status.text = "The community service is unavailable."
-        }
-        stack.addArrangedSubview(status)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let scroll = UIScrollView()
+        let backdrop = EntryBackdrop(frame: view.bounds)
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(backdrop)
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.alwaysBounceVertical = false
+        scroll.keyboardDismissMode = .interactive
         view.addSubview(scroll)
-        scroll.addSubview(stack)
+
+        let brand = entryBrand(logoSize: 76, nameSize: 32)
+        brand.isUserInteractionEnabled = true
+        brand.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard)))
+        let content = Theme.stack([brand], spacing: 24)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(content)
+        if mode == .unavailable {
+            let status = Theme.label(CommunityError.configuration.localizedDescription)
+            status.textAlignment = .center
+            content.addArrangedSubview(status)
+        } else {
+            configureForm()
+            let card = Theme.card([form])
+            card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 18, leading: 16, bottom: 16, trailing: 16)
+            content.addArrangedSubview(card)
+        }
+
         let safe = view.safeAreaLayoutGuide
-        let content = scroll.contentLayoutGuide
         let frame = scroll.frameLayoutGuide
-        let fit = content.heightAnchor.constraint(equalTo: frame.heightAnchor)
-        fit.priority = .defaultLow
+        let guide = scroll.contentLayoutGuide
+        let preferredHeight = guide.heightAnchor.constraint(equalTo: frame.heightAnchor)
+        preferredHeight.priority = .defaultLow
+        let preferredWidth = content.widthAnchor.constraint(equalTo: frame.widthAnchor, constant: -32)
+        preferredWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            artwork.topAnchor.constraint(equalTo: view.topAnchor), artwork.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            artwork.leadingAnchor.constraint(equalTo: view.leadingAnchor), artwork.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: safe.topAnchor), scroll.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            content.widthAnchor.constraint(equalTo: frame.widthAnchor), content.heightAnchor.constraint(greaterThanOrEqualTo: frame.heightAnchor), fit,
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
+            scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            guide.widthAnchor.constraint(equalTo: frame.widthAnchor),
+            guide.heightAnchor.constraint(greaterThanOrEqualTo: frame.heightAnchor), preferredHeight,
+            content.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+            content.widthAnchor.constraint(lessThanOrEqualTo: frame.widthAnchor, constant: -32),
+            content.widthAnchor.constraint(lessThanOrEqualToConstant: 440), preferredWidth,
+            content.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor, constant: 12),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor, constant: -12)
         ])
+        if mode == .unavailable {
+            scroll.topAnchor.constraint(equalTo: safe.topAnchor).isActive = true
+        } else {
+            let back = Theme.bundledIcon("back", label: "Back") { [weak self] in
+                self?.navigationController?.popViewController(animated: true)
+            }
+            back.accessibilityIdentifier = "entry.back"
+            back.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(back)
+            NSLayoutConstraint.activate([
+                back.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+                back.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+                scroll.topAnchor.constraint(equalTo: back.bottomAnchor)
+            ])
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(revealActiveField),
+                                               name: UIResponder.keyboardDidShowNotification, object: nil)
     }
 
-    func showEntryError(_ message: String) {
-        loadViewIfNeeded()
-        status.text = message
+    private func configureForm() {
+        for (field, id) in [(email, "email"), (password, "password"), (confirmation, "confirmPassword")] {
+            field.accessibilityIdentifier = "entry." + id
+            field.adjustsFontForContentSizeCategory = true
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+            field.spellCheckingType = .no
+            field.delegate = self
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+            form.addArrangedSubview(field)
+        }
+        email.keyboardType = .emailAddress
+        email.textContentType = .username
+        email.returnKeyType = .next
+        password.isSecureTextEntry = true
+        password.clearsOnBeginEditing = false
+        confirmation.isSecureTextEntry = true
+        confirmation.clearsOnBeginEditing = false
+        confirmation.textContentType = .newPassword
+        confirmation.returnKeyType = .done
+        form.addArrangedSubview(makeConsentRow())
+        submit.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
+        form.addArrangedSubview(submit)
+        form.addArrangedSubview(toggle)
+        toggle.accessibilityIdentifier = "entry.toggleMode"
+        refreshForm()
+    }
+
+    private func select(_ next: Action, keepingPassword: Bool = false) {
+        dismissKeyboard()
+        action = next
+        if !keepingPassword { password.text = "" }
+        confirmation.text = ""
+        refreshForm()
+    }
+
+    private func refreshForm() {
+        let creating = action == .register
+        email.isHidden = action == .renewConsent
+        password.isHidden = email.isHidden
+        confirmation.isHidden = !creating
+        password.textContentType = creating ? .newPassword : .password
+        password.returnKeyType = creating ? .next : .done
+        toggle.isHidden = action == .renewConsent
+        updateAccountPrompt()
+        switch action {
+        case .signIn:
+            setTitle("Sign in", on: submit)
+            submit.accessibilityIdentifier = "entry.signIn"
+#if DEBUG && targetEnvironment(simulator) && SESE_SAFETY_ACCEPTANCE
+            if ModerationAcceptanceFixture.shared != nil { submit.accessibilityIdentifier = "entry.moderationAcceptance" }
+#endif
+        case .register:
+            setTitle("Sign up", on: submit)
+            submit.accessibilityIdentifier = "entry.signUp"
+        case .renewConsent:
+            setTitle("Continue", on: submit)
+            submit.accessibilityIdentifier = "entry.renewConsent"
+        }
+    }
+
+    private func canOfferRegistration() -> Bool {
+        guard api?.legacyAccountAvailability == .unreadable else { return true }
+        showLegacyReadError()
+        return false
+    }
+
+    private func showLegacyReadError() {
+        notice("Previous account unavailable", CommunityError.legacyCredentialUnavailable.localizedDescription)
+    }
+
+    private func updateAccountPrompt() {
+        let question = action == .signIn ? "Don’t have an account?" : "Have an account?"
+        let actionTitle = action == .signIn ? "Sign up" : "Sign in"
+        var prompt = AttributedString(question + " ")
+        prompt.font = Theme.font(16)
+        prompt.foregroundColor = Theme.secondary
+        var link = AttributedString(actionTitle)
+        link.font = Theme.font(16, display: true)
+        link.foregroundColor = Theme.mint
+        link.underlineStyle = .single
+        toggle.configuration?.attributedTitle = prompt + link
+        toggle.configuration?.titleAlignment = .center
+        toggle.accessibilityLabel = question + " " + actionTitle
+    }
+
+    private func setTitle(_ title: String, on button: UIButton) {
+        var attributes = AttributeContainer()
+        attributes.font = Theme.font(17, display: true)
+        button.configuration?.attributedTitle = AttributedString(title, attributes: attributes)
     }
 
     private func makeConsentRow() -> UIStackView {
-        let box = UIButton(type: .custom)
-        box.setTitle("□", for: .normal)
-        box.setTitle("☑", for: .selected)
-        box.setTitleColor(Theme.mint, for: .normal)
-        box.setTitleColor(Theme.mint, for: .selected)
-        box.titleLabel?.font = Theme.font(29)
-        Task { [weak box] in
-            async let uncheckedImage = Artwork.image("consent-unchecked")
-            async let checkedImage = Artwork.image("consent-checked")
-            let (unchecked, checked) = await (uncheckedImage, checkedImage)
-            guard let unchecked, let checked, let box else { return }
-            box.setTitle(nil, for: .normal)
-            box.setTitle(nil, for: .selected)
-            box.setImage(unchecked, for: .normal)
-            box.setImage(checked, for: .selected)
-        }
-        box.accessibilityLabel = "Agree to the agreements"
-        box.accessibilityIdentifier = "entry.consent"
-        box.accessibilityValue = "Unchecked"
-        box.widthAnchor.constraint(equalToConstant: Theme.iconTouchSize).isActive = true
-        box.heightAnchor.constraint(equalToConstant: Theme.iconTouchSize).isActive = true
-        box.addAction(UIAction { [weak self] _ in
-            guard let self, let box = self.consentBox else { return }
-            box.isSelected.toggle()
-            box.accessibilityValue = box.isSelected ? "Checked" : "Unchecked"
-            self.status.text = nil
+        consent.accessibilityIdentifier = "entry.consent"
+        consent.accessibilityLabel = "Accept the Terms of Service and Privacy Policy"
+        consent.accessibilityValue = "Unchecked"
+        consent.setImage(Artwork.iconImage("consent-unchecked"), for: .normal)
+        consent.setImage(Artwork.iconImage("consent-checked"), for: .selected)
+        consent.widthAnchor.constraint(equalToConstant: Theme.iconTouchSize).isActive = true
+        consent.heightAnchor.constraint(equalToConstant: Theme.iconTouchSize).isActive = true
+        consent.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            consent.isSelected.toggle()
+            consent.accessibilityValue = consent.isSelected ? "Checked" : "Unchecked"
         }, for: .touchUpInside)
-        consentBox = box
-
-        let text = Theme.stack([
-            Theme.label("I agree to these data transfers and the", size: 16),
-            makeAgreementLinks()
-        ], spacing: 0)
-        consentText = text
-        let row = Theme.stack([box, text], spacing: 5, axis: .horizontal)
+        let footnote = Theme.font(13, textStyle: .footnote)
+        for (prefix, kind) in [("I accept the ", AgreementKind.terms), ("and ", .privacy)] {
+            let button = UIButton(type: .system)
+            button.titleLabel?.numberOfLines = 0
+            button.titleLabel?.lineBreakMode = .byWordWrapping
+            button.contentHorizontalAlignment = .leading
+            button.accessibilityLabel = kind.title
+            button.accessibilityTraits = .link
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            button.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                dismissKeyboard()
+                AgreementPage(kind: kind, agreement: api?.agreements?.document(kind)).open(from: self)
+            }, for: .touchUpInside)
+            let title = NSMutableAttributedString(string: prefix, attributes: [
+                .font: footnote, .foregroundColor: Theme.secondary
+            ])
+            title.append(NSAttributedString(string: kind.title, attributes: [
+                .font: footnote, .foregroundColor: Theme.mint,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ]))
+            button.setAttributedTitle(title, for: .normal)
+            button.titleLabel?.adjustsFontForContentSizeCategory = true
+            agreementLinks.addArrangedSubview(button)
+        }
+        let trailingSpace = UIView()
+        trailingSpace.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        agreementLinks.setContentHuggingPriority(.required, for: .horizontal)
+        let row = Theme.stack([consent, agreementLinks, trailingSpace], spacing: 0, axis: .horizontal)
+        row.setCustomSpacing(8, after: consent)
         row.alignment = .center
         return row
     }
 
-    private func makeAgreementLinks() -> UIStackView {
-        let terms = AgreementLinkLabel(.terms) { [weak self] in self?.openAgreement(.terms) }
-        let privacy = AgreementLinkLabel(.privacy) { [weak self] in self?.openAgreement(.privacy) }
-        let conjunction = Theme.label("and", size: 16)
-        conjunction.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let spacer = UIView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let links = Theme.stack([terms, conjunction, privacy, spacer], spacing: 5, axis: .horizontal)
-        links.alignment = .firstBaseline
-        return links
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let availableWidth = form.bounds.width - Theme.iconTouchSize - 8
+        guard availableWidth > 0 else { return }
+        let naturalWidth = agreementLinks.arrangedSubviews.reduce(CGFloat(4)) {
+            $0 + ceil($1.intrinsicContentSize.width)
+        }
+        let axis: NSLayoutConstraint.Axis = naturalWidth <= availableWidth ? .horizontal : .vertical
+        if agreementLinks.axis != axis {
+            agreementLinks.axis = axis
+            agreementLinks.alignment = axis == .horizontal ? .center : .leading
+            agreementLinks.spacing = axis == .horizontal ? 4 : 0
+        }
     }
 
-    private func openAgreement(_ kind: AgreementKind) {
-        guard navigationController?.topViewController === self else { return }
-        let page = AgreementPage(kind: kind, agreement: api?.agreements?.document(kind))
-        page.open(from: self)
+    @objc private func dismissKeyboard() { view.endEditing(true) }
+
+    @objc private func revealActiveField() {
+        guard let field = [email, password, confirmation].first(where: { $0.isFirstResponder }) else { return }
+        scroll.scrollRectToVisible(field.convert(field.bounds, to: scroll).insetBy(dx: 0, dy: -12), animated: false)
     }
 
-    private func beginSignIn() {
-        guard let api, let button = signInButton, button.isEnabled else { return }
-        guard consentBox?.isSelected == true else {
-            status.text = "Agree to the Terms of Service and Privacy Policy to continue."
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        revealActiveField()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        if textField === editingAlertPassword, let alert = presentedViewController as? UIAlertController {
+            alert.textFields?.last?.becomeFirstResponder()
+        } else if textField == email { password.becomeFirstResponder() }
+        else if textField == password, !confirmation.isHidden { confirmation.becomeFirstResponder() }
+        else { textField.resignFirstResponder() }
+        return false
+    }
+
+    private func validate() {
+        guard !working else { return }
+        dismissKeyboard()
+        let address = (email.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let secret = password.text ?? ""
+        if action != .renewConsent {
+            guard address.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#, options: .regularExpression) != nil else {
+                notice("Check your email", "Enter a valid email address.")
+                return
+            }
+            guard !secret.isEmpty else { notice("Enter a password"); return }
+            if action != .signIn, let issue = passwordIssue(secret, confirmation.text ?? "") { notice(issue); return }
+        }
+        guard consent.isSelected else {
+            notice("Agreement required", "Accept the Terms of Service and Privacy Policy to continue.")
             return
         }
-        guard api.agreements != nil else { status.text = CommunityError.agreements.localizedDescription; return }
+        guard api?.agreements != nil else { notice("Agreements unavailable", CommunityError.agreements.localizedDescription); return }
+        authenticate(address, secret, action)
+    }
 
-        let ready = button.configuration
-        var busy = ready
-        var titleAttributes = AttributeContainer()
-        titleAttributes.font = Theme.font(17, display: true)
-        busy?.attributedTitle = AttributedString("Signing in…", attributes: titleAttributes)
-        busy?.showsActivityIndicator = true
-        button.configuration = busy
-        button.isEnabled = false
-        consentBox?.isEnabled = false
-        consentText?.isUserInteractionEnabled = false
-        status.text = nil
+    private func passwordIssue(_ secret: String, _ repeated: String) -> String? {
+        if let issue = CommunityAPI.newPasswordIssue(secret) { return issue }
+        if secret != repeated { return "Passwords do not match" }
+        return nil
+    }
 
+    private func authenticate(_ address: String, _ secret: String, _ requested: Action) {
+        guard !working else { return }
+        working = true
+        form.isUserInteractionEnabled = false
+        submit.configuration?.showsActivityIndicator = true
         Task {
             defer {
-                button.configuration = ready
-                button.isEnabled = true
-                consentBox?.isEnabled = true
-                consentText?.isUserInteractionEnabled = true
+                working = false
+                form.isUserInteractionEnabled = true
+                submit.configuration?.showsActivityIndicator = false
             }
             do {
-                try await entered()
-            } catch let error as CommunityError {
-                status.text = error.localizedDescription
+                try await entered(address, secret, requested)
+            } catch is CancellationError {
+                return
+            } catch CommunityError.registrationAvailable where requested == .signIn {
+                if canOfferRegistration() { offerRegistration(address, password: secret) }
+            } catch CommunityError.legacyCredentialUnavailable {
+                showLegacyReadError()
+            } catch CommunityError.registeredAccountNeedsSignIn {
+                email.text = address
+                select(.signIn, keepingPassword: true)
+                password.text = secret
+                notice("Account created", "Sign in to finish opening Sese.")
             } catch {
-                status.text = "Sign-in is unavailable. Please try again."
+                let message = (error as? LocalizedError)?.errorDescription ?? "Check your connection and try again."
+                notice("Could not continue", message)
             }
         }
     }
-}
 
-private final class AgreementLinkLabel: UILabel {
-    private let follow: () -> Void
-
-    init(_ kind: AgreementKind, follow: @escaping () -> Void) {
-        self.follow = follow
-        super.init(frame: .zero)
-        attributedText = NSAttributedString(string: kind.title, attributes: [
-            .font: Theme.font(16), .foregroundColor: Theme.mint,
-            .underlineStyle: NSUnderlineStyle.single.rawValue
-        ])
-        numberOfLines = 1
-        adjustsFontSizeToFitWidth = true
-        minimumScaleFactor = 0.8
-        adjustsFontForContentSizeCategory = true
-        setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        setContentHuggingPriority(.required, for: .horizontal)
-        isUserInteractionEnabled = true
-        isAccessibilityElement = true
-        accessibilityLabel = kind.title
-        accessibilityTraits = .link
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(open)))
+    private func offerRegistration(_ address: String, password: String) {
+        let alert = UIAlertController(title: "Sign up with this email?", message: address, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Sign up", style: .default) { [weak self] _ in
+            self?.confirmRegistration(address, password: password)
+        })
+        show(alert)
     }
 
-    required init?(coder: NSCoder) { return nil }
+    private func confirmRegistration(_ address: String, password: String) {
+        let alert = UIAlertController(title: "Confirm your password", message: address, preferredStyle: .alert)
+        for (index, input) in [("Password", password), ("Confirm password", "")].enumerated() {
+            alert.addTextField { field in
+                field.placeholder = input.0
+                field.accessibilityLabel = input.0
+                field.isSecureTextEntry = true
+                field.textContentType = .newPassword
+                field.autocapitalizationType = .none
+                field.autocorrectionType = .no
+                field.clearsOnBeginEditing = false
+                field.returnKeyType = index == 0 ? .next : .done
+                field.text = input.1
+            }
+        }
+        editingAlertPassword = alert.textFields?.first
+        editingAlertPassword?.delegate = self
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Confirm", style: .default) { [weak self, weak alert] _ in
+            guard let self, let fields = alert?.textFields else { return }
+            let secret = fields[0].text ?? ""
+            if let issue = passwordIssue(secret, fields[1].text ?? "") {
+                notice(issue) { [weak self] in self?.confirmRegistration(address, password: secret) }
+            } else {
+                authenticate(address, secret, .register)
+            }
+        })
+        show(alert)
+    }
 
-    @objc private func open() { follow() }
+    func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        // Apply the selected edit without UIKit replacing the entire secure field after a focus change.
+        let creating = action == .register
+        let editsNewPassword = creating && (textField === password || textField === confirmation)
+        guard textField === editingAlertPassword || editsNewPassword else { return true }
+        let original = (textField.text ?? "") as NSString
+        guard NSMaxRange(range) <= original.length else { return false }
+        textField.text = original.replacingCharacters(in: range, with: string)
+        if let caret = textField.position(from: textField.beginningOfDocument, offset: range.location + (string as NSString).length) {
+            textField.selectedTextRange = textField.textRange(from: caret, to: caret)
+        }
+        textField.sendActions(for: .editingChanged)
+        return false
+    }
 
-    override func accessibilityActivate() -> Bool {
-        follow()
-        return true
+    private func notice(_ title: String, _ message: String? = nil, onDismiss: (() -> Void)? = nil) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in onDismiss?() })
+        show(alert)
+    }
+
+    private func show(_ alert: UIAlertController) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, viewIfLoaded?.window != nil else { return }
+            let presentAlert: () -> Void = { [weak self] in self?.present(alert, animated: true) }
+            if let previous = presentedViewController as? UIAlertController {
+                if previous.isBeingDismissed, let transition = previous.transitionCoordinator,
+                   transition.animate(alongsideTransition: nil, completion: { _ in presentAlert() }) { return }
+                previous.dismiss(animated: false) { presentAlert() }
+            } else if presentedViewController == nil {
+                presentAlert()
+            }
+        }
     }
 }
 

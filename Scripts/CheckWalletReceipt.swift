@@ -51,7 +51,7 @@ struct CheckWalletReceipt {
         return Data(field(0x30, field(6, pkcs + [2]) + field(0xa0, unsigned)))
     }
 
-    static func main() throws {
+    @MainActor static func main() async throws {
         let payload = Self.payload([item(), item(id: "54321")])
         let receipt = envelope(payload)
         let arguments = CommandLine.arguments.dropFirst()
@@ -78,7 +78,14 @@ struct CheckWalletReceipt {
         check(!matches(envelope(Self.payload([item(), item()]))), "Duplicate transaction")
         check(!matches(envelope(Self.payload([item(extra: attribute(1703, text(transaction)))]))), "Repeated transaction field")
         check(!matches(envelope(Self.payload([item(extra: attribute(1702, text(product)))]))), "Repeated product field")
-        check(!matches(envelope(Self.payload([item(extra: attribute(1712, field(0x16, [])))]))), "Cancelled transaction")
+        let emptyDate = attribute(1712, field(0x16, []))
+        let cancelled = attribute(1712, field(0x16, Array("2026-01-02T03:04:05Z".utf8)))
+        check(matches(envelope(Self.payload([item(extra: emptyDate)]))), "Empty App Store cancellation date")
+        check(!matches(envelope(Self.payload([item(extra: cancelled)]))), "Cancelled transaction")
+        check(!matches(envelope(Self.payload([item(extra: emptyDate + emptyDate)]))), "Repeated cancellation date")
+        check(!matches(envelope(Self.payload([item(extra: emptyDate + cancelled)]))), "Conflicting cancellation dates")
+        check(!matches(envelope(Self.payload([item(extra: attribute(1712, text("")))]))), "Wrong cancellation date type")
+        check(!matches(envelope(Self.payload([item(extra: field(0x30, integer(1712)))]))), "Incomplete cancellation attribute")
         check(!matches(envelope(Self.payload([item()], extra: attribute(2, text(bundle))))), "Repeated bundle")
         check(!matches(receipt.dropLast()), "Truncated receipt")
         check(!matches(receipt + Data([0])), "Trailing bytes")
@@ -111,6 +118,37 @@ struct CheckWalletReceipt {
             }
         }
         #endif
+        let retries = WalletReceiptRetries(delays: [0, 0])
+        var reads = 0
+        var available = false
+        var deliveries = 0
+        func checkDisk() {
+            reads += 1
+            if available { deliveries += 1 }
+        }
+        func drainTimers() async throws {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        retries.schedule(for: transaction, check: checkDisk)
+        retries.schedule(for: transaction, check: checkDisk)
+        try await drainTimers()
+        check(reads == 1 && deliveries == 0, "Duplicate callbacks share a pending receipt check")
+        available = true
+        retries.schedule(for: transaction, check: checkDisk)
+        try await drainTimers()
+        check(reads == 2 && deliveries == 1, "A late file can be read by the next receipt check")
+        retries.schedule(for: transaction, check: checkDisk)
+        try await drainTimers()
+        check(reads == 2, "Receipt checks expire after a bounded number of attempts")
+        retries.schedule(for: "cancelled", check: checkDisk)
+        retries.cancelPending(for: "cancelled")
+        retries.schedule(for: "prior account", check: checkDisk)
+        retries.retain([])
+        try await drainTimers()
+        check(reads == 2, "Finishing an order or switching accounts cancels its pending check")
+        retries.schedule(for: transaction, check: checkDisk)
+        try await drainTimers()
+        check(reads == 3, "A new queue can check the transaction after an account change")
         print("\(count) StoreKit 1 receipt checks passed.")
     }
 }

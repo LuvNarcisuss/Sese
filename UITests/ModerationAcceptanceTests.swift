@@ -9,22 +9,19 @@ final class ModerationAcceptanceTests: XCTestCase {
 
     override func setUpWithError() throws { continueAfterFailure = false }
 
-    func testUnblockPreservesReportUntilWithdrawn() {
-        exercise(unblockFirst: true)
+    func testUnblockPreservesReportUntilWithdrawn() throws {
+        try exercise(unblockFirst: true)
     }
 
-    func testWithdrawReportPreservesBlockUntilUnblocked() {
-        exercise(unblockFirst: false)
+    func testWithdrawReportPreservesBlockUntilUnblocked() throws {
+        try exercise(unblockFirst: false)
     }
 
-    func testCommentReportUpdatesThreadAndCanBeWithdrawn() {
+    func testCommentReportUpdatesThreadAndCanBeWithdrawn() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-ModerationAcceptance", "-PublicCommentAuthor", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        let entry = app.buttons["entry.moderationAcceptance"]
-        XCTAssertTrue(entry.waitForExistence(timeout: 10))
-        app.buttons["entry.consent"].tap()
-        entry.tap()
+        try app.enterIsolatedAccount()
         app.buttons["Search shorts"].tap()
         let results = app.scrollViews["shorts.search.results"]
         let clip = results.buttons[unrelated]
@@ -75,15 +72,11 @@ final class ModerationAcceptanceTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Midnight costume rehearsal."].waitForExistence(timeout: 10))
     }
 
-    private func exercise(unblockFirst: Bool) {
+    private func exercise(unblockFirst: Bool) throws {
         let app = XCUIApplication()
         app.launchArguments = ["-ModerationAcceptance", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        // An ordinary build has no such entry point. Never drive a production account.
-        let fixtureEntry = app.buttons["entry.moderationAcceptance"]
-        XCTAssertTrue(fixtureEntry.waitForExistence(timeout: 10))
-        app.buttons["entry.consent"].tap()
-        fixtureEntry.tap()
+        try app.enterIsolatedAccount()
         let options = app.buttons["Video options"].firstMatch
         XCTAssertTrue(app.staticTexts[reportedVideo].waitForExistence(timeout: 10))
         options.tap()
@@ -176,12 +169,7 @@ final class ReportedCoverAcceptanceTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
-        let login = app.buttons["entry.oneTapSignIn"]
-        if login.waitForExistence(timeout: 8) {
-            let box = app.buttons["entry.consent"]
-            if box.value as? String == "Unchecked" { box.tap() }
-            login.tap()
-        }
+        try app.enterConfiguredAccount()
         let profile = app.tabBars.buttons["Me"]
         XCTAssertTrue(profile.waitForExistence(timeout: 40))
         profile.tap()

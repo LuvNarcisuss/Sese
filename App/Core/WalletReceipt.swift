@@ -1,8 +1,6 @@
 import Foundation
-#if DEBUG && (targetEnvironment(simulator) || os(macOS))
 import CryptoKit
 import Security
-#endif
 
 enum WalletStoreEnvironment: String {
     case apple = "Apple"
@@ -13,6 +11,41 @@ enum WalletStoreEnvironment: String {
     func accepts(previous: String) -> Bool {
         guard let previous = Self(rawValue: previous) else { return false }
         return self == previous || (self == .apple && (previous == .sandbox || previous == .production))
+    }
+}
+
+@MainActor
+final class WalletReceiptRetries {
+    private let delays: [UInt64]
+    private var attempts: [String: Int] = [:]
+    private var pending: [String: Task<Void, Never>] = [:]
+
+    init(delays: [UInt64] = [1, 3, 8, 20, 45, 90].map { $0 * 1_000_000_000 }) {
+        self.delays = delays
+    }
+
+    func schedule(for transaction: String, check: @escaping @MainActor () -> Void) {
+        let attempt = attempts[transaction, default: 0]
+        guard pending[transaction] == nil, attempt < delays.count else { return }
+        let delay = delays[attempt]
+        attempts[transaction] = attempt + 1
+        pending[transaction] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            pending[transaction] = nil
+            check()
+        }
+    }
+
+    func cancelPending(for transaction: String) {
+        pending.removeValue(forKey: transaction)?.cancel()
+    }
+
+    func retain(_ transactions: Set<String>) {
+        for transaction in Array(attempts.keys) where !transactions.contains(transaction) {
+            cancelPending(for: transaction)
+            attempts[transaction] = nil
+        }
     }
 }
 
@@ -147,6 +180,20 @@ enum WalletReceipt {
         containsAny([transaction], in: receipt)
     }
 
+    private static func hasNoCancellationDate(_ attributes: [Field]) -> Bool {
+        var found = false
+        for attribute in attributes {
+            var index = attribute.bytes.startIndex
+            guard attribute.tag == 0x30,
+                  let type = Field.read(attribute.bytes, at: &index)?.integer else { return false }
+            guard type == 1712 else { continue }
+            // App Store receipts may encode an absent cancellation date as an empty IA5String.
+            guard !found, attribute.attribute(1712)?.single(0x16)?.bytes.isEmpty == true else { return false }
+            found = true
+        }
+        return true
+    }
+
     private static func matches(_ transaction: String, product: String, quantity: Int, bundle: String, envelope: Envelope) -> Bool {
         guard !transaction.isEmpty, !product.isEmpty, quantity > 0, envelope.belongs(to: bundle) else { return false }
         var found = false
@@ -158,7 +205,7 @@ enum WalletReceipt {
             }) else { continue }
             guard !found, ids.count == 1, text(1702, in: item) == product,
                   value(1701, in: item)?.single(2)?.integer == quantity,
-                  !item.contains(where: { $0.attribute(1712) != nil }) else { return false }
+                  hasNoCancellationDate(item) else { return false }
             found = true
         }
         return found
@@ -169,7 +216,6 @@ enum WalletReceipt {
         return matches(transaction, product: product, quantity: quantity, bundle: bundle, envelope: receipt)
     }
 
-#if DEBUG && (targetEnvironment(simulator) || os(macOS))
     // PKCS#1 public key exported from Xcode's StoreKitTestCertificate.cer.
     // Local StoreKit testing uses this certificate instead of Apple's App Store chain.
     private static let xcodePublicKey = Data(base64Encoded: "MIIBCgKCAQEA23+QPCxzD9uXJkuTuwr4oSE+yGHZJMheH3U+2pPbMRqRgLm/5QzLPLsORGIm+gQptknnb+Ab5g1ozSVuw3YI9UoLrnp0PMSpC7PPYg/7tLz324ReKOtHDfHti6z1n7AJOKNue8smUAoa4YnRcnYLOUzLT27As1+3lbq5qF1KdKvvb0GlfgmNuj09zXBX2O3v1dp3yJMEHO8JiHhlzoHyjXLnBxpuJhL3MrENuziQawbE/A3llVDNkci6JfRYyYzhcdtKRfMtGZYDVoGmRO51d1tTz3isXbo+X1ArXCmM3cLXKhffIrTX5Hior6htp8HaaC1mzM8pC1As48L75l8SwQIDAQAB")!
@@ -262,6 +308,7 @@ enum WalletReceipt {
         isSigned(by: xcodePublicKey, for: bundle, in: receipt)
     }
 
+#if DEBUG && (targetEnvironment(simulator) || os(macOS))
     static func verifiedXcodePurchase(_ transaction: String, product: String, quantity: Int, bundle: String, in receipt: Data) -> Bool {
         guard let receipt = envelope(receipt),
               matches(transaction, product: product, quantity: quantity, bundle: bundle, envelope: receipt) else { return false }

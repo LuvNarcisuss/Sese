@@ -66,11 +66,12 @@ struct WalletLedger: Codable {
 
 enum WalletError: LocalizedError {
     case invalidCatalog, productUnavailable, paymentsRestricted, unverified, accountChanged, invalidLedger, deliveryPending, insufficientDiamonds
-    case testCheckoutRecorded, externalTestOrderReview
-    case orderConsentRequired, invalidDistrictName, testCurrency, testEnvironment, busy, reconciliation, pendingApproval, outcomeUnknown, unavailable, evidenceRequired
+    case testCheckoutRecorded, externalTestOrderReview, unconfirmedTestOrder, previousPurchasePending, sandboxBindingPending
+    case orderConsentRequired, invalidOrderReference, invalidDistrictName, testCurrency, testEnvironment, busy, reconciliation, pendingApproval, outcomeUnknown, unavailable, evidenceRequired
 
     var errorDescription: String? {
         switch self {
+        case .sandboxBindingPending: return "Apple verified the test purchase. Its original order could not be confirmed yet. Check your purchase again."
         case .invalidCatalog: return "The diamond catalog is unavailable."
         case .productUnavailable: return "This pack is no longer available. Pull down to check prices again."
         case .paymentsRestricted: return "In-app purchases are restricted on this iPhone."
@@ -80,8 +81,11 @@ enum WalletError: LocalizedError {
         case .deliveryPending: return "Your purchase is awaiting delivery. Pull down to check your balance again."
         case .insufficientDiamonds: return "You do not have enough diamonds for this district."
         case .orderConsentRequired: return "Sign in again and review how community purchases share receipts."
-        case .testCheckoutRecorded: return "Test purchase recorded. Community diamonds are unavailable in the test store."
+        case .invalidOrderReference: return "The community order details are incomplete. Return to the store and select the pack again."
+        case .testCheckoutRecorded: return "Test purchase recorded without a community diamond credit."
         case .externalTestOrderReview: return "This test order needs review before the community can confirm delivery. Keep your original order details."
+        case .unconfirmedTestOrder: return "Apple returned a sandbox transaction. Payment for this order is unconfirmed. No diamonds were issued."
+        case .previousPurchasePending: return "Your previous purchase of this pack is still being processed."
         case .testEnvironment: return "This purchase is awaiting settlement in its original test environment."
         case .testCurrency: return "This local StoreKit wallet is available for purchase testing only."
         case .busy: return "Another purchase is open."
@@ -89,7 +93,7 @@ enum WalletError: LocalizedError {
         case .pendingApproval: return "Apple is waiting for approval."
         case .outcomeUnknown: return "Apple has not returned a new transaction. Check your wallet before trying again."
         case .unavailable: return "Connect to your account to update your wallet."
-        case .evidenceRequired: return "The App Store receipt is unavailable. Pull down in Wallet to retry."
+        case .evidenceRequired: return "Your purchase is awaiting its App Store receipt. You can check again in Wallet."
         case .invalidDistrictName: return "Enter a district name between 1 and 30 characters."
         }
     }
@@ -99,8 +103,13 @@ enum WalletError: LocalizedError {
 final class Wallet: NSObject {
     static let shared = Wallet()
     static let didChange = Notification.Name("SeseWalletChanged")
+    static let communityOrderDelivered = Notification.Name("SeseCommunityOrderDelivered")
+    static let sandboxOrderDelivered = communityOrderDelivered
     weak var api: CommunityAPI?
     private(set) var account: UUID?
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+    private(set) var verifiedAcceptanceBalance: (member: UUID, amount: Int)?
+#endif
     #if DEBUG && targetEnvironment(simulator)
     var localStoreKitSession = ProcessInfo.processInfo.environment["SESE_LOCAL_STOREKIT"] == "1"
     #else
@@ -108,6 +117,9 @@ final class Wallet: NSObject {
     #endif
 
     func identifyStoreKitSession() async {
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if AcceptanceStorage.scope != nil { return }
+#endif
         #if DEBUG && targetEnvironment(simulator)
         // The launch option selects an isolated test wallet before Xcode creates its first receipt.
         // Credit and queue removal still require a purchase in a receipt signed by Xcode.
@@ -124,6 +136,8 @@ final class Wallet: NSObject {
     var waiting: (id: UUID, continuation: CheckedContinuation<String?, Error>)?
     var interactionDeadline: Task<Void, Never>?
     var submittedPayments: [UUID: SKPayment] = [:]
+    let purchasingOrders = NSMapTable<SKPaymentTransaction, WalletPurchasingOrder>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
     var checkingOut = false
     var pendingCheckouts: Set<String> = []
     var transactionsInProgress = Set<ObjectIdentifier>()
@@ -132,7 +146,9 @@ final class Wallet: NSObject {
     var finishingIntents: [ObjectIdentifier: UUID] = [:]
     var requestClients: [UUID: WalletStoreRequest] = [:]
     var sendingOrders = Set<UUID>()
+    var orderDeliveryTasks: [UUID: Task<Void, Never>] = [:]
     var receiptRefresh: (started: Date, task: Task<Data, Error>)?
+    let receiptRetries = WalletReceiptRetries()
     var retryTask: Task<Void, Never>?
     var retryDeadline: Date?
     var allowsReceiptPrompt = Set<UUID>()
@@ -141,36 +157,61 @@ final class Wallet: NSObject {
 
     private override init() {
         super.init()
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if AcceptanceStorage.scope != nil {
+            // The live account check uses the real cloud balance and never consumes simulator purchases.
+            localStoreKitSession = false
+            return
+        }
+#endif
         SKPaymentQueue.default().add(self)
     }
 
     func recoverQueuedTransactions() {
-        for transaction in SKPaymentQueue.default().transactions { handle(transaction) }
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+        if AcceptanceStorage.scope != nil { return }
+#endif
+        let transactions = SKPaymentQueue.default().transactions
+        receiptRetries.retain(Set(transactions.compactMap(\.transactionIdentifier)))
+        for transaction in transactions { handle(transaction) }
     }
 
-    func finishDeliveredTransactionsBeforeCheckout() async throws {
-        let purchased = SKPaymentQueue.default().transactions.filter {
-            $0.transactionState == .purchased && !finishRequested.contains(ObjectIdentifier($0))
-        }
+    func finishDeliveredTransactionsBeforeCheckout(for productID: String? = nil) async throws {
+        let purchased = SKPaymentQueue.default().transactions.filter { $0.transactionState == .purchased }
         guard !purchased.isEmpty else { return }
         let state = try journal.read()
         let delivered = state.intents.values.filter { intent in
             guard intent.matchesCurrentContract, [.finishing, .completed].contains(intent.stage) else { return false }
+            if intent.supportsSupplierDirect { return intent.isDeliveredSupplierOrder }
             if intent.environment == "Production" { return intent.localTest != true }
+            if intent.isDeliveredSandboxOrder { return true }
             guard intent.isRecordedTestCheckout || intent.isRecordedSandboxPurchase,
                   let environment = intent.environment, let tid = intent.transaction else { return false }
             let key = environment + "/" + (intent.legacy ? intent.member : intent.id).uuidString + "/" + tid
             return intent.testReceiptDigest?.count == 32 || state.sandboxSignatures?[key]?.isEmpty == false
         }
-        for transaction in purchased {
+        for transaction in purchased where !finishRequested.contains(ObjectIdentifier(transaction)) {
             try Task.checkCancellation()
             let token = transaction.payment.applicationUsername.flatMap(UUID.init(uuidString:))
-            guard let tid = transaction.transactionIdentifier, delivered.contains(where: {
+            guard let tid = transaction.transactionIdentifier else { continue }
+            let saved = state.sandboxQueueReceipts?[tid]
+            let needsSandboxRecheck = saved?.bundle == Bundle.main.bundleIdentifier &&
+                saved?.product == transaction.payment.productIdentifier && saved?.quantity == transaction.payment.quantity
+            guard productID == transaction.payment.productIdentifier || needsSandboxRecheck || delivered.contains(where: {
                 $0.transaction == tid && $0.product == transaction.payment.productIdentifier &&
                     $0.quantity == transaction.payment.quantity && ($0.environment == "Production" || ($0.legacy ? $0.member : $0.id) == token)
             }) else { continue }
             handle(transaction)
             if let verification = transactionTasks[ObjectIdentifier(transaction)] { await verification.value }
+        }
+        guard let productID else { return }
+        // StoreKit removes a finished item asynchronously. Only start the next checkout once it leaves the queue.
+        for _ in 0..<20 {
+            guard SKPaymentQueue.default().transactions.contains(where: {
+                $0.payment.productIdentifier == productID && $0.transactionState == .purchased &&
+                    finishRequested.contains(ObjectIdentifier($0))
+            }) else { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
@@ -178,6 +219,8 @@ final class Wallet: NSObject {
         let previous = account
         account = member
         if previous != member {
+            receiptRetries.retain([])
+            verificationErrors.removeAll()
             if let id = waiting?.id { endInteraction(id, result: .failure(WalletError.accountChanged)) }
             allowsReceiptPrompt.removeAll()
             retryTask?.cancel()
@@ -219,6 +262,7 @@ final class Wallet: NSObject {
     }
 
     var transactionTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    var verificationErrors: [String: Error] = [:]
     private func waitForCurrentTransactions() async {
         for task in Array(transactionTasks.values) { await task.value }
     }
@@ -350,6 +394,9 @@ final class Wallet: NSObject {
             let result = try await self.edge("district-wallet", ["action": "balance"], member)
             let amount = try self.balance(result)
             try self.overlay(member).update { $0.balance = amount; $0.balanceUpdatedAt = Date() }
+#if DEBUG && targetEnvironment(simulator) && SESE_LIVE_AUTH_ACCEPTANCE
+            if AcceptanceStorage.scope != nil { self.verifiedAcceptanceBalance = (member, amount) }
+#endif
             self.notify(member)
         }
     }
