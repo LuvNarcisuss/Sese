@@ -53,8 +53,8 @@ targets:
       - sdk: StoreKit.framework
     settings:
       base:
-        DEVELOPMENT_TEAM: JPTS6M4T5B
-        PRODUCT_BUNDLE_IDENTIFIER: im.seex.sao2
+        DEVELOPMENT_TEAM: ""
+        PRODUCT_BUNDLE_IDENTIFIER: com.sese.citycommunit
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_FILE: App/Config/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/Config/Sese.entitlements

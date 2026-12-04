@@ -2,7 +2,7 @@
 
 Sese is an independent Zootopia fan community. The project uses UIKit, Swift 5 and AVFoundation on portrait iPhones with iOS 16 or later.
 
-Open `Sese.xcodeproj` and select the shared `Sese` scheme. `project.yml` is the source for XcodeGen metadata. Debug and Release use `im.seex.sao2` with development team `JPTS6M4T5B`. The UI test target uses `com.sese.citycommunit.uitests`.
+Open `Sese.xcodeproj` and select the shared `Sese` scheme. `project.yml` is the source for XcodeGen metadata. Debug and Release use `com.sese.citycommunit` with no development team selected. The UI test target uses `com.sese.citycommunit.uitests`.
 
 A fresh build reconstructs the launcher icon and welcome logo from the verified owner-supplied artwork. The app loads its other artwork and licensed gallery photos over HTTPS. See [media delivery](Docs/Media.md) for the asset paths and credits.
 
@@ -34,13 +34,13 @@ Me → Wallet & top up shows the nine [diamond packs](App/CommunityContent/Produ
 
 The shared `Sese` scheme selects [SeseDiamonds.storekit](Configuration/SeseDiamonds.storekit) under Run → Options → StoreKit Configuration. Running from Xcode uses the local nine-pack catalog and StoreKit test transactions. The file stays outside the application bundle. Use a dedicated acceptance account on the designated simulator.
 
-For Apple sandbox checks, select None in the same Run options, disable the SESE_LOCAL_STOREKIT launch environment variable, and verify that the App Store Connect app for `im.seex.sao2` offers the exact Sese product IDs. Xcode logs the catalog result, missing product IDs, and transaction environment in the `InAppPurchase` category.
+For Apple sandbox checks, select None in the same Run options, disable the SESE_LOCAL_STOREKIT launch environment variable, and verify that the App Store Connect app for `com.sese.citycommunit` offers the exact Sese product IDs. Xcode logs the catalog result, missing product IDs, and transaction environment in the `InAppPurchase` category.
 
 The opt-in `WalletPurchaseTests` suite uses the designated simulator and an isolated native test account. Build the Debug scheme with `OTHER_SWIFT_FLAGS='$(inherited) -DSESE_SAFETY_ACCEPTANCE'`. Run `SeseUITests/WalletPurchaseTests` with parallel testing disabled and `TEST_RUNNER_SESE_STOREKIT_ACCEPTANCE=1`. Each case checks the local StoreKit session before opening checkout. The suite covers Ask to Buy, localized prices, direct checkout, repeated purchases and persistence after relaunch.
 
 ## Configuration still needed
 
-- Verify distribution profiles for team `JPTS6M4T5B` and the development signing identity for physical iPhone runs.
+- Verify the App Store distribution profile for `com.sese.citycommunit` and the development signing identity for physical iPhone runs.
 - The local configuration targets the company Sese project. Its bundled password agreements use a revision derived from that project's public URLs. Publication and activation are recorded in the [deployment notes](Docs/Backend/Deployment.md).
 - Verify first and repeat sign-in and account deletion on the company project. Earlier device sign-in checks are recorded in [simulator acceptance](Docs/SimulatorAcceptance.md).
 - Verify the nine consumable product IDs, prices, and availability in App Store Connect for each Bundle ID used with Apple's catalog. The $29.99 and $69.99 IDs were generated for Sese.

@@ -71,7 +71,7 @@ With promotion disabled for the QA installation, the live entry response selecte
 
 ### Signing and wallet deployment
 
-Sese uses the app identifier `im.seex.sao2` and also registers the wake-up scheme `com.sese.citycommunity`. The new agreement disclosure records consent per installed account. Push notification registration starts after consent, and sign-in uses the token available at the time of the request.
+Sese uses the app identifier `com.sese.citycommunit` and also registers the wake-up scheme `com.sese.citycommunity`. The new agreement disclosure records consent per installed account. Push notification registration starts after consent, and sign-in uses the token available at the time of the request.
 
 At that deployment the Sese project served version 2 of both `diamond-settlement` and `district-wallet`. The entrypoint and both shared files of each deployment matched the workspace on readback. The Apple verification library validates the production bundle and environment on the signed evidence. The two supported bundle identities have independent numeric Apple ID configurations. The optional `SESE_SAO2_APP_APPLE_ID` applies to the current bundle, and the existing `SESE_APP_APPLE_ID` continues to apply to its predecessor. Without a configured numeric ID the service requires an Apple-verified AppTransaction for the matching bundle. Both deployed functions returned HTTP 401 to an unauthenticated empty request. This deployment preserved existing reservations and wallet records.
 

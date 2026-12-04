@@ -11,11 +11,11 @@ workflows:
       xcode: "26.5"
       ios_signing:
         distribution_type: app_store
-        bundle_identifier: im.seex.sao2
+        bundle_identifier: com.sese.citycommunit
       vars:
         XCODE_PROJECT: "Sese.xcodeproj"
         XCODE_SCHEME: "Sese"
-        SESE_BUNDLE_ID: "im.seex.sao2"
+        SESE_BUNDLE_ID: "com.sese.citycommunit"
 
     scripts:
       - name: Apply App Store signing profiles

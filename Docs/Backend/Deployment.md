@@ -68,7 +68,7 @@ The isolated PostgreSQL harness also verified approval visibility, blocking, and
 
 ## Outstanding
 
-1. The current app uses Bundle ID `im.seex.sao2` and team `JPTS6M4T5B`. Nine Sese purchase identifiers are configured locally and await confirmation against the Apple catalog.
+1. The current app uses Bundle ID `com.sese.citycommunit` with no development team selected in Xcode. Nine Sese purchase identifiers are configured locally and await confirmation against the Apple catalog.
 2. A trusted operator reviews pending link submissions and Cosplay posts from the Supabase console. The project has no automated review service or assigned moderation staff.
 3. The November 25 hosted chat check below covers two-account text and photo delivery, outsider access and photo cleanup. The current iPhone chat UI has separate acceptance coverage. Voice and video calling require an RTC service.
 4. Production StoreKit catalog availability, device signing, and an actual purchase remain unverified. The Stage B migration makes the Supabase wallet authoritative for native purchases and district spending.

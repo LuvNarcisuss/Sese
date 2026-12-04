@@ -1,6 +1,6 @@
 # Sese iOS project
 
-- The product display name, Xcode project, app target, and shared scheme are Sese. Debug and Release use `im.seex.sao2` with signing team `JPTS6M4T5B`. The external wake-up scheme is `com.sese.citycommunity`. The UI test target uses `com.sese.citycommunit.uitests`.
+- The product display name, Xcode project, app target, and shared scheme are Sese. Debug and Release use `com.sese.citycommunit` with no development team selected. The external wake-up scheme is `com.sese.citycommunity`. The UI test target uses `com.sese.citycommunit.uitests`.
 - Keep the selected Bundle ID, device account alias domain, and wallet directory stable across display name changes. Changing the Bundle ID creates a separate app container and device credential.
 - Native UIKit, Swift 5, AVFoundation, iOS 16+, iPhone only and portrait. Keep project.yml and the generated Xcode project aligned.
 - The five tabs are Shorts, Districts, Cosplay, Chats and Me. Use original ImageGen raster UI art and bundled custom typography. Credit editorial media in the application and in Docs/Media.md.
